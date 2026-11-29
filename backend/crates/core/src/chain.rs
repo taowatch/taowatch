@@ -171,6 +171,21 @@ pub enum EventKind {
 #[derive(scale_decode::DecodeAsType)]
 #[allow(dead_code)] // alpha and fee are decoded but not stored yet
 struct EvStake(Acc, Acc, u64, u64, u16, u64); // coldkey, hotkey, tao, alpha, netuid, fee
+/// `StakeAdded` / `StakeRemoved` in the first months of dTAO, before the fee field.
+#[derive(scale_decode::DecodeAsType)]
+#[allow(dead_code)]
+struct EvStakeNoFee(Acc, Acc, u64, u64, u16); // coldkey, hotkey, tao, alpha, netuid
+
+/// (coldkey, hotkey, tao, netuid) of a stake event, in the current or the early-dTAO layout.
+fn decode_stake(ev: &subxt::events::Event<'_, SubstrateConfig>) -> Result<(Acc, Acc, u64, u16)> {
+    match ev.decode_fields_unchecked_as::<EvStake>() {
+        Ok(e) => Ok((e.0, e.1, e.2, e.4)),
+        Err(first) => match ev.decode_fields_unchecked_as::<EvStakeNoFee>() {
+            Ok(e) => Ok((e.0, e.1, e.2, e.4)),
+            Err(_) => Err(first.into()),
+        },
+    }
+}
 #[derive(scale_decode::DecodeAsType)]
 struct EvStakeMoved(Acc, Acc, u16, Acc, u16, u64); // coldkey, from_hotkey, from_netuid, to_hotkey, to_netuid, tao
 #[derive(scale_decode::DecodeAsType)]
@@ -299,12 +314,12 @@ impl Chain {
                     push(e.coldkey, EventKind::RootClaimTotal { tao_rao: e.tao });
                 }
                 ("SubtensorModule", "StakeAdded") => {
-                    let e: EvStake = ev.decode_fields_unchecked_as()?;
-                    push(e.0, EventKind::StakeAdded { hotkey: AccountId32(e.1), netuid: e.4, tao_rao: e.2 });
+                    let (ck, hk, tao, netuid) = decode_stake(&ev)?;
+                    push(ck, EventKind::StakeAdded { hotkey: AccountId32(hk), netuid, tao_rao: tao });
                 }
                 ("SubtensorModule", "StakeRemoved") => {
-                    let e: EvStake = ev.decode_fields_unchecked_as()?;
-                    push(e.0, EventKind::StakeRemoved { hotkey: AccountId32(e.1), netuid: e.4, tao_rao: e.2 });
+                    let (ck, hk, tao, netuid) = decode_stake(&ev)?;
+                    push(ck, EventKind::StakeRemoved { hotkey: AccountId32(hk), netuid, tao_rao: tao });
                 }
                 ("SubtensorModule", "StakeMoved") => {
                     let e: EvStakeMoved = ev.decode_fields_unchecked_as()?;
