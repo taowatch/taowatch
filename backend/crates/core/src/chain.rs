@@ -202,6 +202,9 @@ pub fn parse_address(s: &str) -> Result<AccountId32> {
 #[derive(Clone)]
 pub struct Chain {
     api: OnlineClient<SubstrateConfig>,
+    rpc: subxt_rpcs::RpcClient,
+    /// Client at the head when connected: only its metadata is used, to build storage keys.
+    keys: subxt::client::OnlineClientAtBlock<SubstrateConfig>,
 }
 
 impl Chain {
@@ -214,9 +217,10 @@ impl Chain {
             _ => url.to_owned(),
         };
         let rpc = subxt_rpcs::RpcClient::from_insecure_url(&url).await.context("connect")?;
-        let backend = LegacyBackend::<SubstrateConfig>::builder().build(rpc);
+        let backend = LegacyBackend::<SubstrateConfig>::builder().build(rpc.clone());
         let api = OnlineClient::<SubstrateConfig>::from_backend(Arc::new(backend)).await?;
-        Ok(Self { api })
+        let keys = api.at_current_block().await?;
+        Ok(Self { api, rpc, keys })
     }
 
     pub fn client(&self) -> &OnlineClient<SubstrateConfig> {
@@ -243,12 +247,29 @@ impl Chain {
 
     /// Cumulative claimed RAO for (hotkey, coldkey) at a block; 0 if absent.
     pub async fn basket_claimed_at(&self, block: u32, hotkey: &AccountId32, coldkey: &AccountId32) -> Result<i64> {
-        let at = self.api.at_block(block).await?;
-        let addr = dynamic::storage::<(Acc, Acc), i64>("SubtensorModule", "BasketClaimed");
-        match at.storage().try_fetch(addr, (hotkey.0, coldkey.0)).await? {
-            Some(v) => Ok(v.decode()?),
-            None => Ok(0),
-        }
+        let key = self
+            .keys
+            .storage()
+            .entry(dynamic::storage::<(Acc, Acc), i64>("SubtensorModule", "BasketClaimed"))?
+            .fetch_key((hotkey.0, coldkey.0))?;
+        Ok(match self.raw_storage(block, key).await? {
+            Some(v) => i64::from_le_bytes(v.get(..8).context("BasketClaimed: short value")?.try_into()?),
+            None => 0,
+        })
+    }
+
+    /// One storage value at an old block by its raw key: just the block hash and the value.
+    ///
+    /// Going through `at_block` would also fetch the block's runtime version (and metadata on
+    /// each runtime upgrade), which archives meter as "historical work" and throttle hard. The
+    /// values read this way (account, basket bookkeeping, a dTAO marker) have a fixed layout and
+    /// keys that never changed, so the head's metadata builds the key and the bytes decode by hand.
+    async fn raw_storage(&self, block: u32, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        let hash: Option<String> = self.rpc.request("chain_getBlockHash", subxt_rpcs::rpc_params![block]).await?;
+        let hash = hash.with_context(|| format!("no block {block}"))?;
+        let value: Option<String> =
+            self.rpc.request("state_getStorage", subxt_rpcs::rpc_params![format!("0x{}", hex::encode(key)), hash]).await?;
+        value.map(|v| hex::decode(v.trim_start_matches("0x")).context("storage value hex")).transpose()
     }
 
     /// Block timestamp (ms) and the events of `block` that touch any of `tracked`.
@@ -347,27 +368,17 @@ impl Chain {
     /// Whether `block` runs dTAO: subnet 1 has an alpha pool. One cheap storage read, so it can
     /// bisect the launch and settle blocks whose stake API fails instead of reading as pre-dTAO.
     pub async fn is_dtao_at(&self, block: u32) -> Result<bool> {
-        let at = self.api.at_block(block).await?;
-        match at.storage().try_fetch(dynamic::storage::<(u16,), u64>("SubtensorModule", "SubnetAlphaIn"), (1u16,)).await {
-            Ok(v) => Ok(v.is_some()),
-            Err(e) => {
-                let e = anyhow::Error::from(e);
-                // The storage item itself does not exist in that runtime yet.
-                if format!("{e:#}").to_ascii_lowercase().contains("not found") { Ok(false) } else { Err(e) }
-            }
-        }
+        let key = self.keys.storage().entry(dynamic::storage::<(u16,), u64>("SubtensorModule", "SubnetAlphaIn"))?.fetch_key((1u16,))?;
+        Ok(self.raw_storage(block, key).await?.is_some())
     }
 
     /// `(nonce, free)` of `coldkey` at `block` ((0, 0) for an account that does not exist yet).
     pub async fn account_at(&self, block: u32, coldkey: &AccountId32) -> Result<AccountState> {
-        let at = self.api.at_block(block).await?;
-        Ok(match at.storage().try_fetch(dynamic::storage::<(Acc,), AccountInfo>("System", "Account"), (coldkey.0,)).await? {
-            Some(v) => {
-                let a = v.decode()?;
-                AccountState { nonce: a.nonce, free_rao: a.data.free }
-            }
-            None => AccountState::default(),
-        })
+        let key = self.keys.storage().entry(dynamic::storage::<(Acc,), AccountInfo>("System", "Account"))?.fetch_key((coldkey.0,))?;
+        match self.raw_storage(block, key).await? {
+            Some(v) => decode_account(&v),
+            None => Ok(AccountState::default()),
+        }
     }
 
     /// Every block in `(from, to]` where the coldkey's account changed, oldest first: its nonce
@@ -398,6 +409,12 @@ impl Chain {
     ) -> Result<Vec<u32>> {
         bisect_changes(from, v_from, to, v_to, |b| self.basket_claimed_at(b, hotkey, coldkey)).await
     }
+}
+
+/// `AccountInfo { nonce: u32, consumers: u32, providers: u32, sufficients: u32, data: { free: u128, .. } }`.
+fn decode_account(v: &[u8]) -> Result<AccountState> {
+    anyhow::ensure!(v.len() >= 32, "System.Account: short value ({} bytes)", v.len());
+    Ok(AccountState { nonce: u32::from_le_bytes(v[0..4].try_into()?), free_rao: u128::from_le_bytes(v[16..32].try_into()?) })
 }
 
 /// `System.Account` fields that change when the coldkey acts or receives TAO.
@@ -656,6 +673,15 @@ async fn snapshot_inner(
 #[cfg(test)]
 mod bisect_tests {
     use super::*;
+
+    #[test]
+    fn decodes_raw_account_info() {
+        let mut v = vec![0u8; 80];
+        v[0..4].copy_from_slice(&38u32.to_le_bytes());
+        v[16..32].copy_from_slice(&664_500_314u128.to_le_bytes());
+        assert_eq!(decode_account(&v).unwrap(), AccountState { nonce: 38, free_rao: 664_500_314 });
+        assert!(decode_account(&v[..20]).is_err());
+    }
 
     /// A value that steps up at the given blocks; counts reads.
     async fn run(steps: &[u32], from: u32, to: u32) -> (Vec<u32>, usize) {
