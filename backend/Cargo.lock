@@ -5026,6 +5026,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dotenvy",
+ "hex",
  "rust_decimal",
  "scale-decode",
  "serde",
