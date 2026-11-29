@@ -205,7 +205,13 @@ pub struct Chain {
 impl Chain {
     pub async fn connect(url: &str) -> Result<Self> {
         // ws:// is allowed: a public read-only node (e.g. lite-finney on :9944) may not serve TLS.
-        let rpc = subxt_rpcs::RpcClient::from_insecure_url(url).await.with_context(|| format!("connect {url}"))?;
+        // The client speaks WebSocket only; an http(s) RPC URL (as providers list it) works over ws(s).
+        let url = match url.split_once("://") {
+            Some(("https", rest)) => format!("wss://{rest}"),
+            Some(("http", rest)) => format!("ws://{rest}"),
+            _ => url.to_owned(),
+        };
+        let rpc = subxt_rpcs::RpcClient::from_insecure_url(&url).await.context("connect")?;
         let backend = LegacyBackend::<SubstrateConfig>::builder().build(rpc);
         let api = OnlineClient::<SubstrateConfig>::from_backend(Arc::new(backend)).await?;
         Ok(Self { api })

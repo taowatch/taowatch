@@ -8,7 +8,7 @@ use anyhow::Result;
 use rust_decimal::prelude::ToPrimitive;
 use sqlx::PgPool;
 use taowatch_core::chain::{self, Chain, SnapshotError, WalletSnapshot};
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::schedule::{BLOCKS_PER_DAY, CumPoint, Plan, backoff_secs, block_for_day, change_windows, is_timeout, is_transient, plan_days};
@@ -16,7 +16,8 @@ use crate::store;
 
 /// History older than dTAO has a different stake layout; ~660 days covers it as of 2026-11.
 const MAX_DAYS: u32 = 700;
-const MAX_ATTEMPTS: u32 = 40;
+/// Tries per archive call (backoff caps at 60 s, so ~10 minutes in all).
+const MAX_ATTEMPTS: u32 = 15;
 /// A point whose calls keep timing out is skipped after this many tries.
 const MAX_TIMEOUTS: u32 = 3;
 /// Stop walking back after this many points in a row were skipped (very old state is too
@@ -80,13 +81,17 @@ macro_rules! retry {
         let mut attempt = 0u32;
         loop {
             let res = match archives.get().await {
-                Ok((i, $chain)) => $call.await.map_err(|e| (Some(i), anyhow::Error::from(e))),
+                Ok((i, chain)) => {
+                    let $chain = &chain;
+                    $call.await.map_err(|e| (Some(i), anyhow::Error::from(e)))
+                }
                 Err(e) => Err((None, e)),
             };
             match res {
                 Ok(v) => break Ok::<_, anyhow::Error>(v),
                 Err((i, e)) if attempt < MAX_ATTEMPTS && (i.is_none() || is_transient(&format!("{e:#}"))) => {
                     if let Some(i) = i {
+                        archives.dropped(i, &e).await;
                         archives.fail_over(i);
                     }
                     tokio::time::sleep(archives.wait(attempt)).await;
@@ -102,27 +107,44 @@ macro_rules! retry {
 /// When the current one is rate-limited or times out, work moves on to the next one.
 pub struct Archives {
     urls: Vec<String>,
-    chains: Vec<OnceCell<Chain>>,
+    /// Open connection per endpoint; `None` until first use or after it dropped.
+    chains: Vec<Mutex<Option<Chain>>>,
     current: AtomicUsize,
 }
 
 impl Archives {
     pub fn new(list: &str) -> Self {
         let urls: Vec<String> = list.split(',').map(str::trim).filter(|u| !u.is_empty()).map(str::to_owned).collect();
-        let chains = urls.iter().map(|_| OnceCell::new()).collect();
+        let chains = urls.iter().map(|_| Mutex::new(None)).collect();
         Self { urls, chains, current: AtomicUsize::new(0) }
     }
 
     /// The endpoint in use (connecting on first use). On a connection error, the next one takes over.
-    async fn get(&self) -> Result<(usize, &Chain)> {
+    async fn get(&self) -> Result<(usize, Chain)> {
         anyhow::ensure!(!self.urls.is_empty(), "SUBTENSOR_ARCHIVE_WS is empty");
         let i = self.current.load(Ordering::Relaxed) % self.urls.len();
-        match self.chains[i].get_or_try_init(|| Chain::connect(&self.urls[i])).await {
-            Ok(c) => Ok((i, c)),
+        let mut slot = self.chains[i].lock().await;
+        if let Some(c) = slot.as_ref() {
+            return Ok((i, c.clone()));
+        }
+        match Chain::connect(&self.urls[i]).await {
+            Ok(c) => {
+                *slot = Some(c.clone());
+                Ok((i, c))
+            }
             Err(e) => {
+                drop(slot);
                 self.fail_over(i);
                 Err(e.context(format!("connect {}", crate::redact(&self.urls[i]))))
             }
+        }
+    }
+
+    /// A dropped WebSocket never recovers ("restart required"): forget it so the next call
+    /// reconnects instead of failing on the dead one until the job gives up.
+    async fn dropped(&self, i: usize, e: &anyhow::Error) {
+        if is_dead_connection(&format!("{e:#}")) && self.chains[i].lock().await.take().is_some() {
+            warn!(endpoint = %crate::redact(&self.urls[i]), "archive connection lost, reconnecting");
         }
     }
 
@@ -139,6 +161,11 @@ impl Archives {
         let n = self.urls.len().max(1) as u32;
         if !(attempt + 1).is_multiple_of(n) { Duration::from_secs(1) } else { Duration::from_secs(backoff_secs(attempt / n)) }
     }
+}
+
+fn is_dead_connection(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("restart required") || e.contains("background task closed") || e.contains("connection closed")
 }
 
 /// Retry transient archive errors, failing over between endpoints; `Ok(None)` = pre-dTAO block.
@@ -158,6 +185,7 @@ async fn snapshot_with_retry(archives: &Archives, block: u32, key: &chain::Accou
             Ok(s) => return Ok(Some(s)),
             Err(SnapshotError::PreDtao) => return Ok(None),
             Err(SnapshotError::Other(e)) if is_transient(&format!("{e:#}")) => {
+                archives.dropped(i, &e).await;
                 if is_timeout(&format!("{e:#}")) {
                     timeouts += 1;
                     if timeouts >= max_timeouts {
@@ -289,11 +317,27 @@ async fn derive_events(pool: &PgPool, archives: &Archives, address: &str, key: &
     let (mut signed, mut stored, mut failed) = (0usize, 0usize, 0usize);
     let mut prev: Option<(u32, u32)> = None;
     for at in points {
-        let n = retry!(archives, |c| c.nonce_at(at, key))?;
+        // An archive failure costs one window, not the whole job: the next window starts fresh.
+        let n = match retry!(archives, |c| c.nonce_at(at, key)) {
+            Ok(n) => n,
+            Err(e) => {
+                warn!(%address, block = at, error = %format!("{e:#}"), "nonce unreadable, window skipped");
+                failed += 1;
+                prev = None;
+                continue;
+            }
+        };
         if let Some((from, n_from)) = prev
             && n != n_from
         {
-            let blocks = retry!(archives, |c| c.signed_blocks(key, from, n_from, at, n))?;
+            let blocks = match retry!(archives, |c| c.signed_blocks(key, from, n_from, at, n)) {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!(%address, from, to = at, error = %format!("{e:#}"), "signed blocks unreadable, window skipped");
+                    failed += 1;
+                    Vec::new()
+                }
+            };
             signed += blocks.len();
             for block in blocks.into_iter().filter(|b| !known.contains(&(*b as i64))) {
                 match retry!(archives, |c| c.wallet_events(block, &wallet)) {
