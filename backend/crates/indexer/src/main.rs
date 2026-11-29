@@ -102,6 +102,17 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("root") => {
+            let usage = "usage: indexer root <block> <hotkey> <coldkey> [--archive]";
+            let block: u32 = args.get(1).context(usage)?.parse()?;
+            let hotkey = chain::parse_address(args.get(2).context(usage)?)?;
+            let coldkey = chain::parse_address(args.get(3).context(usage)?)?;
+            let chain = Chain::connect(&rpc_url()).await?;
+            let shares = chain.root_shares_at(block, &hotkey, &coldkey).await?;
+            let rao = chain.root_stake_at(block, &hotkey, &coldkey).await?;
+            println!("block #{block} root shares {shares:?} stake {} TAO", rao as f64 / 1e9);
+            Ok(())
+        }
         Some("name") => {
             let chain = Chain::connect(&rpc_url()).await?;
             let keys = if args.len() == 1 {

@@ -208,7 +208,7 @@ pub async fn insert_events(pool: &PgPool, block: u32, block_ts_ms: u64, events: 
         };
         let (kind, hotkey, netuid, amount): (&str, Option<String>, Option<i32>, Option<u64>) = match &e.kind {
             EventKind::Claim { hotkey, tao_rao } => ("claim", Some(hotkey.to_string()), Some(0), Some(*tao_rao)),
-            EventKind::RootClaimTotal { tao_rao } => ("root_claim_total", None, Some(0), Some(*tao_rao)),
+            EventKind::RootClaimTotal { tao_rao } => ("root_claim_total", None, Some(0), *tao_rao),
             EventKind::StakeAdded { hotkey, netuid, tao_rao } => {
                 ("stake_added", Some(hotkey.to_string()), Some(*netuid as i32), Some(*tao_rao))
             }
@@ -388,6 +388,33 @@ pub async fn claimed_history(pool: &PgPool, address: &str) -> Result<Vec<(String
     .bind(address)
     .fetch_all(pool)
     .await?)
+}
+
+/// Root positions per stored snapshot: (hotkey, block) wherever the wallet held root stake.
+pub async fn root_points(pool: &PgPool, address: &str) -> Result<Vec<(String, i64)>> {
+    Ok(sqlx::query_as("SELECT DISTINCT hotkey, block FROM position_snapshots WHERE address = $1 AND netuid = 0 ORDER BY hotkey, block")
+        .bind(address)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Time of a block whose `RootClaimed` event for the wallet carried no amount (pre-basket).
+pub async fn unpriced_root_claim(pool: &PgPool, address: &str, block: u32) -> Result<Option<OffsetDateTime>> {
+    Ok(sqlx::query_scalar(
+        "SELECT ts FROM events WHERE address = $1 AND block = $2 AND kind = 'root_claim_total' AND amount IS NULL LIMIT 1",
+    )
+    .bind(address)
+    .bind(block as i64)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Store a claim whose amount was measured from the root stake it added.
+pub async fn record_root_claim(pool: &PgPool, address: &str, hotkey: &str, block: u32, t: OffsetDateTime, rao: u64) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    record_exact_claim(&mut tx, address, hotkey, block, t, rao).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Per stored snapshot: block, nonce (`None` for rows stored before it was recorded) and free TAO.

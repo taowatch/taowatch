@@ -38,6 +38,7 @@ url = "2.5.9"
 rand = "0.10.4"
 sha2 = "0.11.1"
 hex = "0.4.3"
+sp-crypto-hashing = "0.1.0"
 argon2 = "0.6.0"
 # TAO price from Binance's WebSocket stream. TLS via rustls with the same `ring` provider
 # sqlx uses (installed at start-up), so the binary carries a single crypto provider.

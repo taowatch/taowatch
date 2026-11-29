@@ -5031,6 +5031,7 @@ dependencies = [
  "scale-decode",
  "serde",
  "serde_json",
+ "sp-crypto-hashing",
  "sqlx",
  "subxt",
  "subxt-rpcs",

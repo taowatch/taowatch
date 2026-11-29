@@ -124,9 +124,11 @@ pub enum EventKind {
         hotkey: AccountId32,
         tao_rao: u64,
     },
-    /// Coldkey-wide root claim total (emitted alongside per-validator `Claim`s).
+    /// Coldkey-wide root claim total (emitted alongside per-validator `Claim`s). `None` on the
+    /// pre-basket runtimes, whose `RootClaimed` names only the coldkey (automatic claims too):
+    /// the amount is then the root stake the claim added (see [`Chain::root_stake_at`]).
     RootClaimTotal {
-        tao_rao: u64,
+        tao_rao: Option<u64>,
     },
     StakeAdded {
         hotkey: AccountId32,
@@ -196,6 +198,11 @@ struct EvStakeSwapped(Acc, Acc, u16, u16, u64); // coldkey, hotkey, from_netuid,
 struct EvRootClaimed {
     coldkey: Acc,
     tao: u64,
+}
+/// Pre-basket runtimes: `RootClaimed { coldkey }` without the amount.
+#[derive(scale_decode::DecodeAsType)]
+struct EvRootClaimedNoAmount {
+    coldkey: Acc,
 }
 #[derive(scale_decode::DecodeAsType)]
 struct EvBasketClaimed {
@@ -309,10 +316,13 @@ impl Chain {
                     let e: EvBasketClaimed = ev.decode_fields_unchecked_as()?;
                     push(e.coldkey, EventKind::Claim { hotkey: AccountId32(e.hotkey), tao_rao: e.tao });
                 }
-                ("SubtensorModule", "RootClaimed") => {
-                    let e: EvRootClaimed = ev.decode_fields_unchecked_as()?;
-                    push(e.coldkey, EventKind::RootClaimTotal { tao_rao: e.tao });
-                }
+                ("SubtensorModule", "RootClaimed") => match ev.decode_fields_unchecked_as::<EvRootClaimed>() {
+                    Ok(e) => push(e.coldkey, EventKind::RootClaimTotal { tao_rao: Some(e.tao) }),
+                    Err(first) => match ev.decode_fields_unchecked_as::<EvRootClaimedNoAmount>() {
+                        Ok(e) => push(e.coldkey, EventKind::RootClaimTotal { tao_rao: None }),
+                        Err(_) => return Err(first.into()),
+                    },
+                },
                 ("SubtensorModule", "StakeAdded") => {
                     let (ck, hk, tao, netuid) = decode_stake(&ev)?;
                     push(ck, EventKind::StakeAdded { hotkey: AccountId32(hk), netuid, tao_rao: tao });
@@ -410,6 +420,57 @@ impl Chain {
         bisect_changes(from, s_from, to, s_to, |b| self.account_at(b, coldkey)).await
     }
 
+    /// The coldkey's root share entry for `hotkey` at `block`, as stored (for change detection).
+    pub async fn root_shares_at(&self, block: u32, hotkey: &AccountId32, coldkey: &AccountId32) -> Result<PoolValue> {
+        let tail = [blake2_128_concat(&hotkey.0), blake2_128_concat(&coldkey.0), ROOT.to_le_bytes().to_vec()].concat();
+        if let Some(v) = self.raw_storage(block, storage_key("Alpha", &tail)).await? {
+            return PoolValue::fixed(&v);
+        }
+        match self.raw_storage(block, storage_key("AlphaV2", &tail)).await? {
+            Some(v) => PoolValue::safe_float(&v),
+            None => Ok(PoolValue::ZERO),
+        }
+    }
+
+    /// Root stake (TAO, in rao) of `coldkey` on `hotkey` at `block`: its pool shares times the
+    /// hotkey's root alpha over the pool's total shares. Raw reads, valid on every dTAO runtime
+    /// (`Alpha` / `TotalHotkeyShares` as U64F64, later `…V2` as SafeFloat).
+    pub async fn root_stake_at(&self, block: u32, hotkey: &AccountId32, coldkey: &AccountId32) -> Result<u64> {
+        let shares = self.root_shares_at(block, hotkey, coldkey).await?;
+        if shares == PoolValue::ZERO {
+            return Ok(0);
+        }
+        let hot = [blake2_128_concat(&hotkey.0), ROOT.to_le_bytes().to_vec()].concat();
+        let total = match self.raw_storage(block, storage_key("TotalHotkeyShares", &hot)).await? {
+            Some(v) => PoolValue::fixed(&v)?,
+            None => match self.raw_storage(block, storage_key("TotalHotkeySharesV2", &hot)).await? {
+                Some(v) => PoolValue::safe_float(&v)?,
+                None => PoolValue::ZERO,
+            },
+        };
+        let alpha = match self.raw_storage(block, storage_key("TotalHotkeyAlpha", &hot)).await? {
+            Some(v) => u64::from_le_bytes(v.get(..8).context("TotalHotkeyAlpha: short value")?.try_into()?),
+            None => 0,
+        };
+        let total = total.to_f64();
+        anyhow::ensure!(total > 0.0, "root pool of {hotkey} has no shares at {block}");
+        Ok((shares.to_f64() / total * alpha as f64).round() as u64)
+    }
+
+    /// Every block in `(from, to]` where the coldkey's root shares on `hotkey` changed, oldest
+    /// first: its own stakes and moves, and claims (whose TAO is staked onto root).
+    pub async fn root_share_change_blocks(
+        &self,
+        hotkey: &AccountId32,
+        coldkey: &AccountId32,
+        from: u32,
+        v_from: PoolValue,
+        to: u32,
+        v_to: PoolValue,
+    ) -> Result<Vec<u32>> {
+        bisect_changes(from, v_from, to, v_to, |b| self.root_shares_at(b, hotkey, coldkey)).await
+    }
+
     /// Every block in `(from, to]` where the `BasketClaimed(hotkey, coldkey)` bookkeeping
     /// changed, oldest first. It moves on claims (manual or automatic) and on stake changes, and
     /// its jump is NOT the TAO received: confirm claims and amounts with [`Chain::wallet_events`].
@@ -430,6 +491,48 @@ impl Chain {
 fn decode_account(v: &[u8]) -> Result<AccountState> {
     anyhow::ensure!(v.len() >= 32, "System.Account: short value ({} bytes)", v.len());
     Ok(AccountState { nonce: u32::from_le_bytes(v[0..4].try_into()?), free_rao: u128::from_le_bytes(v[16..32].try_into()?) })
+}
+
+const ROOT: u16 = 0;
+
+/// `twox128(SubtensorModule) ++ twox128(item) ++ tail`. Built by hand because some items
+/// read here (`Alpha`, `TotalHotkeyShares`) only exist in older runtimes' metadata.
+fn storage_key(item: &str, tail: &[u8]) -> Vec<u8> {
+    [&sp_crypto_hashing::twox_128(b"SubtensorModule")[..], &sp_crypto_hashing::twox_128(item.as_bytes())[..], tail].concat()
+}
+
+fn blake2_128_concat(b: &[u8]) -> Vec<u8> {
+    [&sp_crypto_hashing::blake2_128(b)[..], b].concat()
+}
+
+/// A share-pool number as stored: U64F64 (`exp == FIXED`) or SafeFloat (`mantissa * 10^exp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolValue {
+    mantissa: u128,
+    exp: i64,
+}
+
+impl PoolValue {
+    const FIXED: i64 = i64::MIN;
+    pub const ZERO: PoolValue = PoolValue { mantissa: 0, exp: 0 };
+
+    fn fixed(v: &[u8]) -> Result<Self> {
+        let bits = u128::from_le_bytes(v.get(..16).context("U64F64: short value")?.try_into()?);
+        Ok(if bits == 0 { Self::ZERO } else { Self { mantissa: bits, exp: Self::FIXED } })
+    }
+
+    fn safe_float(v: &[u8]) -> Result<Self> {
+        anyhow::ensure!(v.len() >= 24, "SafeFloat: short value ({} bytes)", v.len());
+        let mantissa = u128::from_le_bytes(v[..16].try_into()?);
+        Ok(if mantissa == 0 { Self::ZERO } else { Self { mantissa, exp: i64::from_le_bytes(v[16..24].try_into()?) } })
+    }
+
+    fn to_f64(self) -> f64 {
+        match self.exp {
+            Self::FIXED => self.mantissa as f64 / 18_446_744_073_709_551_616.0,
+            e => self.mantissa as f64 * 10f64.powi(e.clamp(-300, 300) as i32),
+        }
+    }
 }
 
 /// `System.Account` fields that change when the coldkey acts or receives TAO.
@@ -696,6 +799,19 @@ mod bisect_tests {
         v[16..32].copy_from_slice(&664_500_314u128.to_le_bytes());
         assert_eq!(decode_account(&v).unwrap(), AccountState { nonce: 38, free_rao: 664_500_314 });
         assert!(decode_account(&v[..20]).is_err());
+    }
+
+    #[test]
+    fn storage_keys_and_pool_values() {
+        // twox128("Sudo") is a well-known prefix.
+        assert_eq!(hex::encode(sp_crypto_hashing::twox_128(b"Sudo")), "5c0d1176a568c1f92944340dbfed9e9c");
+        assert_eq!(storage_key("Alpha", &[1, 2]).len(), 34);
+        // U64F64 1.5 and SafeFloat 15 * 10^-1.
+        let fixed = PoolValue::fixed(&(3u128 << 63).to_le_bytes()).unwrap();
+        assert_eq!(fixed.to_f64(), 1.5);
+        let sf = PoolValue::safe_float(&[15u128.to_le_bytes().to_vec(), (-1i64).to_le_bytes().to_vec()].concat()).unwrap();
+        assert!((sf.to_f64() - 1.5).abs() < 1e-12);
+        assert_eq!(PoolValue::fixed(&[0u8; 16]).unwrap(), PoolValue::ZERO);
     }
 
     /// A value that steps up at the given blocks; counts reads.

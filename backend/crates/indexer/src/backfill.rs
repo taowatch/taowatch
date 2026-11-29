@@ -232,7 +232,9 @@ async fn snapshot_with_retry(archives: &Archives, block: u32, key: &chain::Accou
 /// 1. snapshots at the plan's points (daily, then weekly), for the value history;
 /// 2. events at every block where the coldkey's account changed (nonce or free balance), found
 ///    by bisecting between those snapshots: stakes, unstakes, moves, transfers, manual claims;
-/// 3. automatic claims: `BasketClaimed` changes the blocks of pass 2 do not explain.
+/// 3. claims nobody signed in the basket era: `BasketClaimed` changes pass 2 does not explain;
+/// 4. automatic root claims before the basket (old runtimes): root share changes, priced from
+///    the root stake they added since their event has no amount.
 ///
 /// Points the archive refused are left out and the job ends in `error`; it is retried later and
 /// only the missing points are read again.
@@ -297,7 +299,8 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
     }
 
     let read = derive_events(pool, archives, &job.address, &key, head, floor).await?;
-    derive_claims(pool, archives, &job.address, &key, &read).await?;
+    let read = derive_claims(pool, archives, &job.address, &key, &read).await?;
+    derive_root_claims(pool, archives, &job.address, &key, read, floor).await?;
     if skipped > 0 {
         anyhow::bail!("{skipped} history points unreadable on the archive now; retrying later");
     }
@@ -431,7 +434,13 @@ async fn derive_events(
 /// snapshots where it moved, the blocks whose events were already read (pass 2) are bracketed
 /// with two reads each; only a sub-stretch that still changed is bisected, and the blocks found
 /// there have their events read (a claim is stored only from its event, with its real amount).
-async fn derive_claims(pool: &PgPool, archives: &Archives, address: &str, key: &chain::AccountId32, read: &HashSet<u32>) -> Result<()> {
+async fn derive_claims(
+    pool: &PgPool,
+    archives: &Archives,
+    address: &str,
+    key: &chain::AccountId32,
+    read: &HashSet<u32>,
+) -> Result<HashSet<u32>> {
     let mut by_hotkey: BTreeMap<String, Vec<(u32, i64)>> = BTreeMap::new();
     for (hk, block, _, cum) in store::claimed_history(pool, address).await? {
         let rao = (cum * Decimal::from(1_000_000_000u64)).to_i64().unwrap_or(0);
@@ -492,6 +501,95 @@ async fn derive_claims(pool: &PgPool, archives: &Archives, address: &str, key: &
         }
     }
     info!(%address, bracket_reads = probes, events = found, "unsigned claims checked");
+    Ok(read)
+}
+
+/// Pass 4: root claims of the runtimes before the basket, automatic ones included.
+///
+/// The chain claimed root dividends for each staker every few days, swapped them to TAO and
+/// staked that on root, with an event that names only the coldkey. Per hotkey, the stretches
+/// between stored snapshots (up to the first basket snapshot) where the wallet's root shares
+/// changed are bisected with cheap raw reads; a block found there whose events hold such a
+/// `RootClaimed` is a claim, worth the root stake it added (read just before and at it).
+/// Stretches where the shares did not move cost one read per end.
+async fn derive_root_claims(
+    pool: &PgPool,
+    archives: &Archives,
+    address: &str,
+    key: &chain::AccountId32,
+    mut read: HashSet<u32>,
+    floor: Option<u32>,
+) -> Result<()> {
+    let basket_start = store::claimed_history(pool, address).await?.iter().map(|r| r.1 as u32).min();
+    let mut blocks: Vec<u32> = store::stored_blocks(pool, address).await?.into_iter().map(|b| b as u32).collect();
+    blocks.retain(|b| floor.is_none_or(|f| *b > f) && basket_start.is_none_or(|s| *b <= s));
+    blocks.sort_unstable();
+    let mut held: BTreeMap<String, HashSet<u32>> = BTreeMap::new();
+    for (hk, b) in store::root_points(pool, address).await? {
+        held.entry(hk).or_default().insert(b as u32);
+    }
+    let (mut probes, mut claims, mut failed) = (0usize, 0usize, 0usize);
+    for (hk, at) in &held {
+        let hotkey = chain::parse_address(hk)?;
+        let mut shares: BTreeMap<u32, chain::PoolValue> = BTreeMap::new();
+        for w in blocks.windows(2) {
+            let (lo, hi) = (w[0], w[1]);
+            if !at.contains(&lo) && !at.contains(&hi) {
+                continue;
+            }
+            let mut ends = [chain::PoolValue::ZERO; 2];
+            let mut ok = true;
+            for (i, b) in [lo, hi].into_iter().enumerate() {
+                if let Some(v) = shares.get(&b) {
+                    ends[i] = *v;
+                    continue;
+                }
+                probes += 1;
+                match retry!(archives, |c| c.root_shares_at(b, &hotkey, key)) {
+                    Ok(v) => {
+                        shares.insert(b, v);
+                        ends[i] = v;
+                    }
+                    Err(e) => {
+                        warn!(%address, block = b, error = %format!("{e:#}"), "root shares unreadable, stretch skipped");
+                        ok = false;
+                    }
+                }
+            }
+            if !ok || ends[0] == ends[1] {
+                failed += usize::from(!ok);
+                continue;
+            }
+            let changes = match retry!(archives, |c| c.root_share_change_blocks(&hotkey, key, lo, ends[0], hi, ends[1])) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(%address, from = lo, to = hi, error = %format!("{e:#}"), "root share changes unreadable, stretch skipped");
+                    failed += 1;
+                    continue;
+                }
+            };
+            for b in changes {
+                if read.insert(b) {
+                    let (ok, _) = read_events(pool, archives, address, key, b).await?;
+                    failed += usize::from(!ok);
+                }
+                let Some(t) = store::unpriced_root_claim(pool, address, b).await? else { continue };
+                match (retry!(archives, |c| c.root_stake_at(b - 1, &hotkey, key)), retry!(archives, |c| c.root_stake_at(b, &hotkey, key))) {
+                    (Ok(before), Ok(after)) if after > before => {
+                        store::record_root_claim(pool, address, hk, b, t, after - before).await?;
+                        claims += 1;
+                    }
+                    (Ok(_), Ok(_)) => {}
+                    (Err(e), _) | (_, Err(e)) => {
+                        warn!(%address, block = b, error = %format!("{e:#}"), "root claim amount unreadable, skipped");
+                        failed += 1;
+                    }
+                }
+            }
+            tokio::time::sleep(PAUSE / 4).await;
+        }
+    }
+    info!(%address, share_reads = probes, claims, unreadable = failed, "pre-basket root claims checked");
     Ok(())
 }
 
