@@ -26,6 +26,15 @@ impl Plan {
     }
 }
 
+/// The recommended plan samples daily this far back, then weekly.
+pub const DAILY_DAYS: u32 = 120;
+
+/// A stored snapshot this close (in blocks) to a plan point stands in for it: half the plan's
+/// spacing there. The head moves between runs, so the points never land on the same blocks.
+pub fn point_tolerance(days_back: u32) -> u32 {
+    if days_back <= DAILY_DAYS { BLOCKS_PER_DAY / 2 } else { BLOCKS_PER_DAY * 7 / 2 }
+}
+
 /// "Days back from head" to sample, newest first (recent history shows up first, and the
 /// walk back can stop at dTAO), deduplicated. Day 0 = head.
 pub fn plan_days(plan: Plan) -> Vec<u32> {
@@ -33,7 +42,7 @@ pub fn plan_days(plan: Plan) -> Vec<u32> {
         Plan::None => vec![],
         Plan::Short => (0..=30).collect(),
         Plan::Recommended { max_days } => {
-            let daily = 120.min(max_days);
+            let daily = DAILY_DAYS.min(max_days);
             let mut d: Vec<u32> = (0..=daily).collect();
             d.extend((daily + 7..=max_days).step_by(7));
             d
@@ -142,6 +151,15 @@ mod tests {
         let next_day = (t / DAY_MS + 1) * DAY_MS;
         assert_eq!(due_snapshot(Some(next_day - 1), next_day), Some(SnapshotKind::Daily));
         assert_eq!(due_snapshot(Some(t), t - 1), None);
+    }
+
+    #[test]
+    fn stored_points_cover_plan_points_half_a_spacing_away() {
+        assert_eq!(point_tolerance(0), BLOCKS_PER_DAY / 2);
+        assert_eq!(point_tolerance(DAILY_DAYS), BLOCKS_PER_DAY / 2);
+        // Weekly points: a run a day later must not take them again (seen: 7063 blocks apart).
+        assert!(point_tolerance(DAILY_DAYS + 7) > 7_063);
+        assert!(point_tolerance(DAILY_DAYS + 7) < BLOCKS_PER_DAY * 7 / 2 + 1);
     }
 
     #[test]

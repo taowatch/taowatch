@@ -12,7 +12,7 @@ use taowatch_core::chain::{self, AccountState, Chain, SnapshotError, WalletSnaps
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use crate::schedule::{BLOCKS_PER_DAY, Plan, backoff_secs, block_for_day, is_timeout, is_transient, plan_days};
+use crate::schedule::{Plan, backoff_secs, block_for_day, is_timeout, is_transient, plan_days, point_tolerance};
 use crate::store;
 
 /// Upper bound of the walk back; it really ends at dTAO launch (~650 days before 2026-11),
@@ -242,7 +242,6 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
     let total = days.len() as i32;
     let stored = store::stored_blocks(pool, &job.address).await?;
     let mut floor = store::job_from_block(pool, &job.address).await?;
-    let half_day = (BLOCKS_PER_DAY / 2) as i64;
 
     let (mut done, mut skipped) = (0, 0u32);
     // Points go newest first; once a block has no basket runtime, older ones do not either.
@@ -254,7 +253,8 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
             break; // before dTAO, found on an earlier run
         }
         // Resume support: skip points already covered by an earlier run.
-        if stored.iter().any(|b| (b - block as i64).abs() < half_day) {
+        let near = point_tolerance(d) as i64;
+        if stored.iter().any(|b| (b - block as i64).abs() < near) {
             continue;
         }
         match snapshot_with_retry(archives, block, &key, basket).await {
