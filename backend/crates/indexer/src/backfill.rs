@@ -95,7 +95,9 @@ macro_rules! retry {
                         archives.dropped(i, &e).await;
                         archives.fail_over(i);
                     }
-                    tokio::time::sleep(archives.wait(attempt)).await;
+                    let wait = archives.wait(attempt);
+                    warn!(attempt, wait = wait.as_secs(), error = %format!("{e:#}"), "archive busy, retrying");
+                    tokio::time::sleep(wait).await;
                     attempt += 1;
                 }
                 Err((_, e)) => break Err(e),
@@ -244,6 +246,8 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
     let mut floor = store::job_from_block(pool, &job.address).await?;
 
     let (mut done, mut skipped) = (0, 0u32);
+    // A block found to be before dTAO this run.
+    let mut pre = None;
     // Points go newest first; once a block has no basket runtime, older ones do not either.
     let mut basket = true;
     for d in days {
@@ -263,9 +267,12 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
                 store::insert_snapshot(pool, &job.address, "backfill", &s).await?;
             }
             Ok(None) => {
-                info!(address = %job.address, days_back = d, block, "reached dTAO launch, history complete");
-                store::set_job_from_block(pool, &job.address, block).await?;
-                floor = Some(block);
+                pre = Some(block);
+                break;
+            }
+            // A pre-dTAO block can fail ("Internal error") instead of reading as pre-dTAO.
+            Err(_) if matches!(retry!(archives, |c| c.is_dtao_at(block)), Ok(false)) => {
+                pre = Some(block);
                 break;
             }
             Err(e) => {
@@ -277,6 +284,17 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
         tokio::time::sleep(PAUSE).await;
     }
     store::job_progress(pool, &job.address, total, total).await?;
+    if let Some(p) = pre.or(floor) {
+        floor = Some(match dtao_floor(pool, archives, &job.address, &key, p, head).await {
+            Ok(f) => f,
+            // Searching from the cruder bound still finds every event, it just reads more.
+            Err(e) => {
+                warn!(address = %job.address, error = %format!("{e:#}"), "dTAO launch not located, starting from an earlier block");
+                store::set_job_from_block(pool, &job.address, p).await?;
+                p
+            }
+        });
+    }
 
     let read = derive_events(pool, archives, &job.address, &key, head, floor).await?;
     derive_claims(pool, archives, &job.address, &key, &read).await?;
@@ -285,6 +303,31 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
     }
     info!(address = %job.address, "backfill done");
     Ok(())
+}
+
+/// The last block before dTAO launch, given `pre`, a block known to be before it. Bisected with
+/// cheap storage reads between `pre` and the oldest stored snapshot, so the event search starts
+/// at launch rather than up to a week before; stored as the job's `from_block`, together with a
+/// snapshot at the launch block itself. Already exact (one read) on later runs.
+async fn dtao_floor(pool: &PgPool, archives: &Archives, address: &str, key: &chain::AccountId32, pre: u32, head: u32) -> Result<u32> {
+    if retry!(archives, |c| c.is_dtao_at(pre + 1))? {
+        store::set_job_from_block(pool, address, pre).await?;
+        return Ok(pre);
+    }
+    let mut hi = store::stored_blocks(pool, address).await?.into_iter().map(|b| b as u32).filter(|b| *b > pre).min().unwrap_or(head);
+    let mut lo = pre;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if retry!(archives, |c| c.is_dtao_at(mid))? { hi = mid } else { lo = mid }
+    }
+    info!(%address, launch = hi, "reached dTAO launch, history complete");
+    store::set_job_from_block(pool, address, lo).await?;
+    match snapshot_with_retry(archives, hi, key, false).await {
+        Ok(Some(s)) => store::insert_snapshot(pool, address, "backfill", &s).await?,
+        Ok(None) => {}
+        Err(e) => warn!(%address, block = hi, error = %format!("{e:#}"), "launch snapshot unreadable"),
+    }
+    Ok(lo)
 }
 
 /// Read and store the wallet's events in `block`; `false` if the block cannot be decoded (an

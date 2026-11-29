@@ -344,6 +344,20 @@ impl Chain {
         Ok((ts, out))
     }
 
+    /// Whether `block` runs dTAO: subnet 1 has an alpha pool. One cheap storage read, so it can
+    /// bisect the launch and settle blocks whose stake API fails instead of reading as pre-dTAO.
+    pub async fn is_dtao_at(&self, block: u32) -> Result<bool> {
+        let at = self.api.at_block(block).await?;
+        match at.storage().try_fetch(dynamic::storage::<(u16,), u64>("SubtensorModule", "SubnetAlphaIn"), (1u16,)).await {
+            Ok(v) => Ok(v.is_some()),
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                // The storage item itself does not exist in that runtime yet.
+                if format!("{e:#}").to_ascii_lowercase().contains("not found") { Ok(false) } else { Err(e) }
+            }
+        }
+    }
+
     /// `(nonce, free)` of `coldkey` at `block` ((0, 0) for an account that does not exist yet).
     pub async fn account_at(&self, block: u32, coldkey: &AccountId32) -> Result<AccountState> {
         let at = self.api.at_block(block).await?;
