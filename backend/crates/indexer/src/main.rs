@@ -84,7 +84,7 @@ async fn main() -> Result<()> {
             let chain = Chain::connect(&rpc_url()).await?;
             let key = chain::parse_address(address)?;
             let snap = match opt("--at") {
-                Some(b) => chain.snapshot_at(b.parse()?, &key).await,
+                Some(b) => chain.snapshot_at(b.parse()?, &key, true).await,
                 None => chain.snapshot(&key).await,
             }
             .map_err(anyhow::Error::from)?;

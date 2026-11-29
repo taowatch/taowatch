@@ -77,6 +77,8 @@ pub struct WalletSnapshot {
     pub block: u32,
     pub timestamp_ms: u64,
     pub free_rao: u128,
+    /// Transactions the coldkey has signed so far (`System.Account.nonce`).
+    pub nonce: u32,
     pub positions: Vec<Position>,
     /// `None` before the basket runtime existed.
     pub claimable_rao: Option<u64>,
@@ -229,13 +231,14 @@ impl Chain {
     pub async fn snapshot(&self, coldkey: &AccountId32) -> Result<WalletSnapshot, SnapshotError> {
         let at = self.api.at_current_block().await.map_err(anyhow::Error::from)?;
         let block = at.block_number() as u32;
-        snapshot_inner(&at, block, coldkey).await
+        snapshot_inner(&at, block, coldkey, true).await
     }
 
-    /// Snapshot at a historical block (needs an archive node for old blocks).
-    pub async fn snapshot_at(&self, block: u32, coldkey: &AccountId32) -> Result<WalletSnapshot, SnapshotError> {
+    /// Snapshot at a historical block (needs an archive node for old blocks). `basket: false`
+    /// skips the basket calls, for blocks known to be older than the basket runtime.
+    pub async fn snapshot_at(&self, block: u32, coldkey: &AccountId32, basket: bool) -> Result<WalletSnapshot, SnapshotError> {
         let at = self.api.at_block(block).await.map_err(anyhow::Error::from)?;
-        snapshot_inner(&at, block, coldkey).await
+        snapshot_inner(&at, block, coldkey, basket).await
     }
 
     /// Cumulative claimed RAO for (hotkey, coldkey) at a block; 0 if absent.
@@ -341,64 +344,81 @@ impl Chain {
         Ok((ts, out))
     }
 
-    /// Account nonce of `coldkey` at `block` (0 for an account that does not exist yet).
-    pub async fn nonce_at(&self, block: u32, coldkey: &AccountId32) -> Result<u32> {
+    /// `(nonce, free)` of `coldkey` at `block` ((0, 0) for an account that does not exist yet).
+    pub async fn account_at(&self, block: u32, coldkey: &AccountId32) -> Result<AccountState> {
         let at = self.api.at_block(block).await?;
         Ok(match at.storage().try_fetch(dynamic::storage::<(Acc,), AccountInfo>("System", "Account"), (coldkey.0,)).await? {
-            Some(v) => v.decode()?.nonce,
-            None => 0,
+            Some(v) => {
+                let a = v.decode()?;
+                AccountState { nonce: a.nonce, free_rao: a.data.free }
+            }
+            None => AccountState::default(),
         })
     }
 
-    /// Every block in `(from, to]` where `coldkey` signed a transaction (its nonce went up),
-    /// oldest first, by bisecting the nonce. Stake, unstake, move and transfers all need the
-    /// coldkey's signature, so their blocks are all here (calls made through a proxy are not).
-    /// `n_from` / `n_to` are the nonces at `from` / `to` when already known.
-    pub async fn signed_blocks(&self, coldkey: &AccountId32, from: u32, n_from: u32, to: u32, n_to: u32) -> Result<Vec<u32>> {
-        let mut out = Vec::new();
-        let mut stack = vec![(from, n_from, to, n_to)];
-        while let Some((lo, n_lo, hi, n_hi)) = stack.pop() {
-            if n_lo == n_hi || hi <= lo {
-                continue;
-            }
-            if hi - lo == 1 {
-                out.push(hi);
-                continue;
-            }
-            let mid = lo + (hi - lo) / 2;
-            let n_mid = self.nonce_at(mid, coldkey).await?;
-            stack.push((lo, n_lo, mid, n_mid));
-            stack.push((mid, n_mid, hi, n_hi));
-        }
-        out.sort_unstable();
-        Ok(out)
+    /// Every block in `(from, to]` where the coldkey's account changed, oldest first: its nonce
+    /// (it signed a stake, unstake, move, transfer or claim) or its free balance (e.g. a
+    /// transfer in). One cheap storage read per probe. `s_from` / `s_to` are the known states.
+    pub async fn account_change_blocks(
+        &self,
+        coldkey: &AccountId32,
+        from: u32,
+        s_from: AccountState,
+        to: u32,
+        s_to: AccountState,
+    ) -> Result<Vec<u32>> {
+        bisect_changes(from, s_from, to, s_to, |b| self.account_at(b, coldkey)).await
     }
 
-    /// All blocks in `(from, to]` where the `BasketClaimed(hotkey, coldkey)` accounting
-    /// value changed, newest first, found by repeated binary search.
-    ///
-    /// NOTE: this storage is basket bookkeeping ("reward debt"): it also moves when stake
-    /// is added, and its jump on a claim is NOT the TAO received. Use it only to locate
-    /// candidate blocks, then confirm claims and amounts with [`Chain::wallet_events`].
-    pub async fn basket_change_blocks(&self, hotkey: &AccountId32, coldkey: &AccountId32, from: u32, to: u32) -> Result<Vec<u32>> {
-        let mut out = Vec::new();
-        let base = self.basket_claimed_at(from, hotkey, coldkey).await?;
-        let mut hi_end = to;
-        while hi_end > from {
-            let cur = self.basket_claimed_at(hi_end, hotkey, coldkey).await?;
-            if cur == base {
-                break;
-            }
-            let (mut lo, mut hi) = (from, hi_end);
-            while hi - lo > 1 {
-                let mid = lo + (hi - lo) / 2;
-                if self.basket_claimed_at(mid, hotkey, coldkey).await? == cur { hi = mid } else { lo = mid }
-            }
-            out.push(hi);
-            hi_end = hi - 1;
-        }
-        Ok(out)
+    /// Every block in `(from, to]` where the `BasketClaimed(hotkey, coldkey)` bookkeeping
+    /// changed, oldest first. It moves on claims (manual or automatic) and on stake changes, and
+    /// its jump is NOT the TAO received: confirm claims and amounts with [`Chain::wallet_events`].
+    pub async fn basket_change_blocks(
+        &self,
+        hotkey: &AccountId32,
+        coldkey: &AccountId32,
+        from: u32,
+        v_from: i64,
+        to: u32,
+        v_to: i64,
+    ) -> Result<Vec<u32>> {
+        bisect_changes(from, v_from, to, v_to, |b| self.basket_claimed_at(b, hotkey, coldkey)).await
     }
+}
+
+/// `System.Account` fields that change when the coldkey acts or receives TAO.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccountState {
+    pub nonce: u32,
+    pub free_rao: u128,
+}
+
+/// Blocks in `(from, to]` where `read` changes value, oldest first, by bisection. A stretch
+/// whose ends are equal is taken as unchanged (a change and its exact reversal inside it is
+/// missed; with the nonce in the state that cannot happen for the account's own actions).
+async fn bisect_changes<T, F, Fut>(from: u32, v_from: T, to: u32, v_to: T, read: F) -> Result<Vec<u32>>
+where
+    T: PartialEq + Copy,
+    F: Fn(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut out = Vec::new();
+    let mut stack = vec![(from, v_from, to, v_to)];
+    while let Some((lo, v_lo, hi, v_hi)) = stack.pop() {
+        if v_lo == v_hi || hi <= lo {
+            continue;
+        }
+        if hi - lo == 1 {
+            out.push(hi);
+            continue;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let v_mid = read(mid).await?;
+        stack.push((lo, v_lo, mid, v_mid));
+        stack.push((mid, v_mid, hi, v_hi));
+    }
+    out.sort_unstable();
+    Ok(out)
 }
 
 /// Pallet account that holds staked TAO (`modlsubtensr…`): transfers to/from it are the money
@@ -509,6 +529,7 @@ async fn snapshot_inner(
     at: &subxt::client::OnlineClientAtBlock<SubstrateConfig>,
     block: u32,
     coldkey: &AccountId32,
+    basket: bool,
 ) -> Result<WalletSnapshot, SnapshotError> {
     let ck = coldkey.0;
 
@@ -521,15 +542,16 @@ async fn snapshot_inner(
         .map_err(ctx("decode Timestamp.Now"))?;
 
     // A never-funded account has no System.Account entry: that is 0, other errors propagate.
-    let free_rao = match at
+    let account = match at
         .storage()
         .try_fetch(dynamic::storage::<(Acc,), AccountInfo>("System", "Account"), (ck,))
         .await
         .map_err(ctx("System.Account"))?
     {
-        Some(v) => v.decode().map_err(ctx("decode System.Account"))?.data.free,
-        None => 0,
+        Some(v) => v.decode().map_err(ctx("decode System.Account"))?,
+        None => AccountInfo { nonce: 0, data: AccountData { free: 0 } },
     };
+    let (free_rao, nonce) = (account.data.free, account.nonce);
 
     let raw: Vec<RawStakeInfo> = match at
         .runtime_apis()
@@ -572,12 +594,15 @@ async fn snapshot_inner(
 
     // Basket API is absent on older runtimes: that is `None`. Any other error (rate limit,
     // timeout) must propagate so the caller retries instead of storing a false "no data".
-    let claimable_rao: Option<u64> =
+    let claimable_rao: Option<u64> = if !basket {
+        None
+    } else {
         match at.runtime_apis().call(dynamic::runtime_api_call::<_, u64>("BetaBasketRuntimeApi", "get_root_basket_owed", (ck,))).await {
             Ok(v) => Some(v),
             Err(e) if api_missing(&e.to_string()) => None,
             Err(e) => return Err(anyhow::Error::from(e).context("get_root_basket_owed").into()),
-        };
+        }
+    };
 
     let mut previews = Vec::new();
     let mut claimed_rao = Vec::new();
@@ -611,7 +636,38 @@ async fn snapshot_inner(
         }
     }
 
-    Ok(WalletSnapshot { block, timestamp_ms, free_rao, positions, claimable_rao, previews, claimed_rao })
+    Ok(WalletSnapshot { block, timestamp_ms, free_rao, nonce, positions, claimable_rao, previews, claimed_rao })
+}
+
+#[cfg(test)]
+mod bisect_tests {
+    use super::*;
+
+    /// A value that steps up at the given blocks; counts reads.
+    async fn run(steps: &[u32], from: u32, to: u32) -> (Vec<u32>, usize) {
+        let reads = std::cell::Cell::new(0);
+        let at = |b: u32| steps.iter().filter(|s| **s <= b).count();
+        let found = bisect_changes(from, at(from), to, at(to), |b| {
+            reads.set(reads.get() + 1);
+            std::future::ready(Ok(at(b)))
+        })
+        .await
+        .unwrap();
+        (found, reads.get())
+    }
+
+    #[tokio::test]
+    async fn finds_every_change_oldest_first() {
+        let (found, reads) = run(&[1_000_050, 1_000_051, 1_049_999], 1_000_000, 1_050_400).await;
+        assert_eq!(found, [1_000_050, 1_000_051, 1_049_999]);
+        assert!(reads < 60, "{reads} reads"); // ~16 per change over a weekly stretch
+    }
+
+    #[tokio::test]
+    async fn unchanged_stretch_costs_nothing() {
+        assert_eq!(run(&[5], 10, 50_000).await, (vec![], 0));
+        assert_eq!(run(&[11], 10, 11).await, (vec![11], 0));
+    }
 }
 
 #[cfg(test)]

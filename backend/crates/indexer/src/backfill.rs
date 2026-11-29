@@ -1,28 +1,29 @@
 //! History backfill from archive nodes (with fallback). Each worker handles one wallet at a time.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use sqlx::PgPool;
-use taowatch_core::chain::{self, Chain, SnapshotError, WalletSnapshot};
+use taowatch_core::chain::{self, AccountState, Chain, SnapshotError, WalletSnapshot};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use crate::schedule::{BLOCKS_PER_DAY, CumPoint, Plan, backoff_secs, block_for_day, change_windows, is_timeout, is_transient, plan_days};
+use crate::schedule::{BLOCKS_PER_DAY, Plan, backoff_secs, block_for_day, is_timeout, is_transient, plan_days};
 use crate::store;
 
-/// History older than dTAO has a different stake layout; ~660 days covers it as of 2026-11.
-const MAX_DAYS: u32 = 700;
+/// Upper bound of the walk back; it really ends at dTAO launch (~650 days before 2026-11),
+/// the first block whose stake layout reads as `PreDtao`.
+const MAX_DAYS: u32 = 1500;
 /// Tries per archive call (backoff caps at 60 s, so ~10 minutes in all).
 const MAX_ATTEMPTS: u32 = 15;
 /// A point whose calls keep timing out is skipped after this many tries.
 const MAX_TIMEOUTS: u32 = 3;
-/// Stop walking back after this many points in a row were skipped (very old state is too
-/// slow to read on this archive).
-const MAX_SKIPPED_IN_A_ROW: u32 = 3;
+/// An endpoint that rate-limits or errors is left alone this long while others take the load.
+const COOLDOWN: Duration = Duration::from_secs(30);
 /// Pause between archive points to stay under the archive's rate limit.
 const PAUSE: Duration = Duration::from_millis(800);
 
@@ -103,26 +104,46 @@ macro_rules! retry {
     }};
 }
 
-/// Archive endpoints in order of preference (`SUBTENSOR_ARCHIVE_WS`, comma-separated).
-/// When the current one is rate-limited or times out, work moves on to the next one.
+/// Archive endpoints (`SUBTENSOR_ARCHIVE_WS`, comma-separated). Calls are spread over them in
+/// turn, so each one's rate limit only sees part of the load; one that rate-limits or errors
+/// cools down for a while and the others carry on.
 pub struct Archives {
     urls: Vec<String>,
     /// Open connection per endpoint; `None` until first use or after it dropped.
     chains: Vec<Mutex<Option<Chain>>>,
-    current: AtomicUsize,
+    next: AtomicUsize,
+    /// Per endpoint: cooling down until this many ms after `epoch`.
+    cool_until: Vec<AtomicU64>,
+    epoch: Instant,
 }
 
 impl Archives {
     pub fn new(list: &str) -> Self {
         let urls: Vec<String> = list.split(',').map(str::trim).filter(|u| !u.is_empty()).map(str::to_owned).collect();
         let chains = urls.iter().map(|_| Mutex::new(None)).collect();
-        Self { urls, chains, current: AtomicUsize::new(0) }
+        let cool_until = urls.iter().map(|_| AtomicU64::new(0)).collect();
+        Self { urls, chains, next: AtomicUsize::new(0), cool_until, epoch: Instant::now() }
     }
 
-    /// The endpoint in use (connecting on first use). On a connection error, the next one takes over.
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Next endpoint in turn that is not cooling down; if all are, the one that recovers first.
+    fn pick(&self) -> usize {
+        let n = self.urls.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let now = self.now_ms();
+        (0..n)
+            .map(|k| (start + k) % n)
+            .find(|&i| self.cool_until[i].load(Ordering::Relaxed) <= now)
+            .unwrap_or_else(|| (0..n).min_by_key(|&i| self.cool_until[i].load(Ordering::Relaxed)).unwrap_or(0))
+    }
+
+    /// An endpoint for the next call (connecting on first use). A connect error cools it down.
     async fn get(&self) -> Result<(usize, Chain)> {
         anyhow::ensure!(!self.urls.is_empty(), "SUBTENSOR_ARCHIVE_WS is empty");
-        let i = self.current.load(Ordering::Relaxed) % self.urls.len();
+        let i = self.pick();
         let mut slot = self.chains[i].lock().await;
         if let Some(c) = slot.as_ref() {
             return Ok((i, c.clone()));
@@ -148,11 +169,13 @@ impl Archives {
         }
     }
 
-    /// Move on from endpoint `from` (no-op if another worker already did).
-    fn fail_over(&self, from: usize) {
-        let n = self.urls.len();
-        if n > 1 && self.current.compare_exchange(from, (from + 1) % n, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            info!(from = %crate::redact(&self.urls[from]), to = %crate::redact(&self.urls[(from + 1) % n]), "switching archive endpoint");
+    /// Endpoint `i` failed: leave it alone for `COOLDOWN` (only matters with more than one).
+    fn fail_over(&self, i: usize) {
+        if self.urls.len() > 1 {
+            let until = self.now_ms() + COOLDOWN.as_millis() as u64;
+            if self.cool_until[i].swap(until, Ordering::Relaxed) <= self.now_ms() {
+                info!(endpoint = %crate::redact(&self.urls[i]), secs = COOLDOWN.as_secs(), "archive endpoint cooling down");
+            }
         }
     }
 
@@ -169,7 +192,7 @@ fn is_dead_connection(err: &str) -> bool {
 }
 
 /// Retry transient archive errors, failing over between endpoints; `Ok(None)` = pre-dTAO block.
-async fn snapshot_with_retry(archives: &Archives, block: u32, key: &chain::AccountId32) -> Result<Option<WalletSnapshot>> {
+async fn snapshot_with_retry(archives: &Archives, block: u32, key: &chain::AccountId32, basket: bool) -> Result<Option<WalletSnapshot>> {
     let mut timeouts = 0;
     let max_timeouts = MAX_TIMEOUTS * archives.urls.len().max(1) as u32;
     for attempt in 0..MAX_ATTEMPTS {
@@ -181,7 +204,7 @@ async fn snapshot_with_retry(archives: &Archives, block: u32, key: &chain::Accou
                 continue;
             }
         };
-        match chain.snapshot_at(block, key).await {
+        match chain.snapshot_at(block, key, basket).await {
             Ok(s) => return Ok(Some(s)),
             Err(SnapshotError::PreDtao) => return Ok(None),
             Err(SnapshotError::Other(e)) if is_transient(&format!("{e:#}")) => {
@@ -203,6 +226,14 @@ async fn snapshot_with_retry(archives: &Archives, block: u32, key: &chain::Accou
     anyhow::bail!("gave up on block {block} after {MAX_ATTEMPTS} attempts")
 }
 
+/// One wallet, back to dTAO launch, in three passes that each read only what changed:
+/// 1. snapshots at the plan's points (daily, then weekly), for the value history;
+/// 2. events at every block where the coldkey's account changed (nonce or free balance), found
+///    by bisecting between those snapshots: stakes, unstakes, moves, transfers, manual claims;
+/// 3. automatic claims: `BasketClaimed` changes the blocks of pass 2 do not explain.
+///
+/// Points the archive refused are left out and the job ends in `error`; it is retried later and
+/// only the missing points are read again.
 async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result<()> {
     let plan = Plan::parse(&job.plan, MAX_DAYS).unwrap_or(Plan::Short);
     let key = chain::parse_address(&job.address)?;
@@ -210,153 +241,214 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
     let days = plan_days(plan);
     let total = days.len() as i32;
     let stored = store::stored_blocks(pool, &job.address).await?;
+    let mut floor = store::job_from_block(pool, &job.address).await?;
     let half_day = (BLOCKS_PER_DAY / 2) as i64;
 
-    let mut done = 0;
-    let mut skipped_in_a_row = 0;
+    let (mut done, mut skipped) = (0, 0u32);
+    // Points go newest first; once a block has no basket runtime, older ones do not either.
+    let mut basket = true;
     for d in days {
         done += 1;
-        let Some(block) = block_for_day(head, d) else { continue };
+        let Some(block) = block_for_day(head, d) else { break };
+        if floor.is_some_and(|f| block <= f) {
+            break; // before dTAO, found on an earlier run
+        }
         // Resume support: skip points already covered by an earlier run.
         if stored.iter().any(|b| (b - block as i64).abs() < half_day) {
             continue;
         }
-        match snapshot_with_retry(archives, block, &key).await {
+        match snapshot_with_retry(archives, block, &key, basket).await {
             Ok(Some(s)) => {
+                basket &= s.claimable_rao.is_some();
                 store::insert_snapshot(pool, &job.address, "backfill", &s).await?;
-                skipped_in_a_row = 0;
             }
             Ok(None) => {
-                // Points are newest first: everything older is before dTAO as well.
-                info!(address = %job.address, days_back = d, "reached dTAO launch, history complete");
-                store::job_progress(pool, &job.address, total, total).await?;
+                info!(address = %job.address, days_back = d, block, "reached dTAO launch, history complete");
+                store::set_job_from_block(pool, &job.address, block).await?;
+                floor = Some(block);
                 break;
             }
             Err(e) => {
-                warn!(address = %job.address, days_back = d, error = %format!("{e:#}"), "point skipped");
-                skipped_in_a_row += 1;
-                if skipped_in_a_row >= MAX_SKIPPED_IN_A_ROW {
-                    warn!(address = %job.address, days_back = d, "older history is unreadable on this archive, stopping here");
-                    store::job_progress(pool, &job.address, total, total).await?;
-                    break;
-                }
+                warn!(address = %job.address, days_back = d, error = %format!("{e:#}"), "point skipped, retried on the next run");
+                skipped += 1;
             }
         }
         store::job_progress(pool, &job.address, done, total).await?;
         tokio::time::sleep(PAUSE).await;
     }
+    store::job_progress(pool, &job.address, total, total).await?;
 
-    derive_claims(pool, archives, &job.address, &key).await?;
-    derive_events(pool, archives, &job.address, &key, head).await?;
+    let read = derive_events(pool, archives, &job.address, &key, head, floor).await?;
+    derive_claims(pool, archives, &job.address, &key, &read).await?;
+    if skipped > 0 {
+        anyhow::bail!("{skipped} history points unreadable on the archive now; retrying later");
+    }
     info!(address = %job.address, "backfill done");
     Ok(())
 }
 
-/// Find every claim in the backfilled range.
-///
-/// `BasketClaimed` storage only says *where* something changed (claims and stake
-/// changes both move it). For each window between snapshots where it changed we
-/// binary-search the exact blocks, then read those blocks' events: a claim is
-/// recorded only if a `BasketClaimed` event exists, with the TAO amount it reports.
-async fn derive_claims(pool: &PgPool, archives: &Archives, address: &str, key: &chain::AccountId32) -> Result<()> {
-    let rows = store::claimed_history(pool, address).await?;
-    let mut by_hotkey: BTreeMap<String, Vec<CumPoint>> = BTreeMap::new();
-    for (hk, block, t, cum) in rows {
-        let rao = (cum * rust_decimal::Decimal::from(1_000_000_000u64)).to_u64().unwrap_or(0);
-        let ms = (t.unix_timestamp_nanos() / 1_000_000) as u64;
-        by_hotkey.entry(hk).or_default().push(CumPoint { block: block as u32, ts_ms: ms, claimed_cum: rao });
-    }
-
+/// Read and store the wallet's events in `block`; `false` if the block cannot be decoded (an
+/// old runtime with a different event layout), which is logged and skipped.
+async fn read_events(pool: &PgPool, archives: &Archives, address: &str, key: &chain::AccountId32, block: u32) -> Result<(bool, usize)> {
     let wallet = HashSet::from([key.0]);
-    let mut checked = HashSet::new();
-    let mut found = 0;
-    for (hk, pts) in &by_hotkey {
-        let hotkey = chain::parse_address(hk)?;
-        for w in change_windows(pts) {
-            let blocks = retry!(archives, |c| c.basket_change_blocks(&hotkey, key, w.after_block, w.at_block))?;
-            for block in blocks {
-                if !checked.insert(block) {
-                    continue; // already read this block's events for another validator
-                }
-                let (ts_ms, events) = retry!(archives, |c| c.wallet_events(block, &wallet))?;
-                let mut per_hotkey: BTreeMap<String, u64> = BTreeMap::new();
-                for e in events {
-                    if let chain::EventKind::Claim { hotkey, tao_rao } = e.kind {
-                        *per_hotkey.entry(hotkey.to_string()).or_default() += tao_rao;
-                    }
-                }
-                if per_hotkey.is_empty() {
-                    continue; // bookkeeping moved because of a stake change, not a claim
-                }
-                let mut tx = pool.begin().await?;
-                for (claim_hk, rao) in per_hotkey {
-                    store::record_exact_claim(&mut tx, address, &claim_hk, block, store::ts(ts_ms)?, rao).await?;
-                    found += 1;
-                }
-                tx.commit().await?;
-            }
+    match retry!(archives, |c| c.wallet_events(block, &wallet)) {
+        Ok((ts_ms, events)) => {
+            store::insert_events(pool, block, ts_ms, &events).await?;
+            Ok((true, events.len()))
+        }
+        Err(e) => {
+            warn!(%address, block, error = %format!("{e:#}"), "events unreadable, skipped");
+            Ok((false, 0))
         }
     }
-    info!(%address, claims = found, blocks_checked = checked.len(), "claims confirmed from events");
-    Ok(())
 }
 
-/// Find every stake / unstake / move / transfer the wallet made in the backfilled range.
+/// Pass 2: every block in (floor, head] where the coldkey's account changed, and its events.
 ///
-/// They all need the coldkey's signature, so its nonce goes up in exactly those blocks: per
-/// window between stored snapshots (and up to the head) where the nonce changed, bisect the
-/// blocks, then store their events. Blocks whose events are already stored (the live loop saw
-/// them) are not read again; event storage is idempotent, so a rerun only costs nonce reads.
-async fn derive_events(pool: &PgPool, archives: &Archives, address: &str, key: &chain::AccountId32, head: u32) -> Result<()> {
-    let mut points: Vec<u32> = store::stored_blocks(pool, address).await?.into_iter().map(|b| b as u32).filter(|b| *b < head).collect();
-    points.push(head);
-    points.sort_unstable();
-    points.dedup();
-    let known = store::event_blocks(pool, address).await?;
-    let wallet = HashSet::from([key.0]);
-    let (mut signed, mut stored, mut failed) = (0usize, 0usize, 0usize);
-    let mut prev: Option<(u32, u32)> = None;
-    for at in points {
-        // An archive failure costs one window, not the whole job: the next window starts fresh.
-        let n = match retry!(archives, |c| c.nonce_at(at, key)) {
-            Ok(n) => n,
-            Err(e) => {
-                warn!(%address, block = at, error = %format!("{e:#}"), "nonce unreadable, window skipped");
-                failed += 1;
-                prev = None;
+/// Stake, unstake, move, transfer out and manual claims are signed by the coldkey, so its nonce
+/// goes up; a transfer in changes its free balance. Each stored snapshot already has both (older
+/// rows get the nonce read once), so stretches where neither changed cost nothing; the others
+/// are bisected with cheap storage reads. Returns every block whose events were looked at.
+async fn derive_events(
+    pool: &PgPool,
+    archives: &Archives,
+    address: &str,
+    key: &chain::AccountId32,
+    head: u32,
+    floor: Option<u32>,
+) -> Result<HashSet<u32>> {
+    let mut points: Vec<(u32, Option<AccountState>)> = Vec::new();
+    for (block, nonce, free) in store::account_points(pool, address).await? {
+        let block = block as u32;
+        if block >= head || floor.is_some_and(|f| block <= f) {
+            continue;
+        }
+        let state =
+            nonce.map(|n| AccountState { nonce: n as u32, free_rao: (free * Decimal::from(1_000_000_000u64)).to_u128().unwrap_or(0) });
+        points.push((block, state));
+    }
+    if let Some(f) = floor {
+        points.insert(0, (f, None));
+    }
+    points.push((head, None));
+
+    let known: HashSet<u32> = store::event_blocks(pool, address).await?.into_iter().map(|b| b as u32).collect();
+    let mut read = known.clone();
+    let (mut changed, mut stored, mut failed) = (0usize, 0usize, 0usize);
+    let mut prev: Option<(u32, AccountState)> = None;
+    for (at, state) in points {
+        let state = match state {
+            Some(s) => s,
+            None => match retry!(archives, |c| c.account_at(at, key)) {
+                Ok(s) => {
+                    if Some(at) != floor && at != head {
+                        store::set_snapshot_nonce(pool, address, at, s.nonce).await?;
+                    }
+                    s
+                }
+                // An archive failure costs one stretch, not the whole job.
+                Err(e) => {
+                    warn!(%address, block = at, error = %format!("{e:#}"), "account unreadable, stretch skipped");
+                    failed += 1;
+                    prev = None;
+                    continue;
+                }
+            },
+        };
+        if let Some((from, s_from)) = prev
+            && s_from != state
+        {
+            match retry!(archives, |c| c.account_change_blocks(key, from, s_from, at, state)) {
+                Ok(blocks) => {
+                    changed += blocks.len();
+                    for block in blocks {
+                        if read.insert(block) {
+                            let (ok, n) = read_events(pool, archives, address, key, block).await?;
+                            stored += n;
+                            failed += usize::from(!ok);
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(%address, from, to = at, error = %format!("{e:#}"), "account changes unreadable, stretch skipped");
+                    failed += 1;
+                }
+            }
+            tokio::time::sleep(PAUSE / 4).await;
+        }
+        prev = Some((at, state));
+    }
+    info!(%address, changed_blocks = changed, events = stored, unreadable = failed, "wallet events backfilled");
+    Ok(read)
+}
+
+/// Pass 3: claims nobody signed (automatic root claims).
+///
+/// `BasketClaimed(hotkey, coldkey)` moves on every claim and stake change. Per stretch between
+/// snapshots where it moved, the blocks whose events were already read (pass 2) are bracketed
+/// with two reads each; only a sub-stretch that still changed is bisected, and the blocks found
+/// there have their events read (a claim is stored only from its event, with its real amount).
+async fn derive_claims(pool: &PgPool, archives: &Archives, address: &str, key: &chain::AccountId32, read: &HashSet<u32>) -> Result<()> {
+    let mut by_hotkey: BTreeMap<String, Vec<(u32, i64)>> = BTreeMap::new();
+    for (hk, block, _, cum) in store::claimed_history(pool, address).await? {
+        let rao = (cum * Decimal::from(1_000_000_000u64)).to_i64().unwrap_or(0);
+        by_hotkey.entry(hk).or_default().push((block as u32, rao));
+    }
+    let mut read = read.clone();
+    let (mut probes, mut found) = (0usize, 0usize);
+    for (hk, pts) in &by_hotkey {
+        let hotkey = chain::parse_address(hk)?;
+        for w in pts.windows(2) {
+            let ((lo, v_lo), (hi, v_hi)) = (w[0], w[1]);
+            if v_lo == v_hi {
                 continue;
             }
-        };
-        if let Some((from, n_from)) = prev
-            && n != n_from
-        {
-            let blocks = match retry!(archives, |c| c.signed_blocks(key, from, n_from, at, n)) {
-                Ok(b) => b,
-                Err(e) => {
-                    warn!(%address, from, to = at, error = %format!("{e:#}"), "signed blocks unreadable, window skipped");
-                    failed += 1;
-                    Vec::new()
-                }
-            };
-            signed += blocks.len();
-            for block in blocks.into_iter().filter(|b| !known.contains(&(*b as i64))) {
-                match retry!(archives, |c| c.wallet_events(block, &wallet)) {
-                    Ok((ts_ms, events)) => {
-                        store::insert_events(pool, block, ts_ms, &events).await?;
-                        stored += events.len();
+            // Sub-stretches between the already-read blocks: (lo, k1-1], (k1, k2-1], … (kn, hi].
+            let mut inside: Vec<u32> = read.iter().copied().filter(|b| *b > lo && *b <= hi).collect();
+            inside.sort_unstable();
+            let mut stretches = Vec::new();
+            let mut start = (lo, v_lo);
+            let mut ok = true;
+            for k in inside {
+                let before = if k - 1 == start.0 { Ok(start.1) } else { retry!(archives, |c| c.basket_claimed_at(k - 1, &hotkey, key)) };
+                let at_k = retry!(archives, |c| c.basket_claimed_at(k, &hotkey, key));
+                probes += 2;
+                match (before, at_k) {
+                    (Ok(b), Ok(a)) => {
+                        stretches.push((start, (k - 1, b)));
+                        start = (k, a);
                     }
-                    // An old runtime with a different event layout: skip that block, keep going.
-                    Err(e) => {
-                        failed += 1;
-                        warn!(%address, block, error = %format!("{e:#}"), "events unreadable, skipped");
+                    (Err(e), _) | (_, Err(e)) => {
+                        warn!(%address, block = k, error = %format!("{e:#}"), "basket unreadable, stretch skipped");
+                        ok = false;
+                        break;
                     }
                 }
             }
+            if !ok {
+                continue;
+            }
+            stretches.push((start, (hi, v_hi)));
+            for ((a, va), (b, vb)) in stretches {
+                if va == vb || b <= a {
+                    continue;
+                }
+                match retry!(archives, |c| c.basket_change_blocks(&hotkey, key, a, va, b, vb)) {
+                    Ok(blocks) => {
+                        for block in blocks {
+                            if read.insert(block) {
+                                let (_, n) = read_events(pool, archives, address, key, block).await?;
+                                found += n;
+                            }
+                        }
+                    }
+                    Err(e) => warn!(%address, from = a, to = b, error = %format!("{e:#}"), "basket changes unreadable, stretch skipped"),
+                }
+                tokio::time::sleep(PAUSE / 4).await;
+            }
         }
-        prev = Some((at, n));
-        tokio::time::sleep(PAUSE / 4).await;
     }
-    info!(%address, signed_blocks = signed, events = stored, unreadable = failed, "wallet events backfilled");
+    info!(%address, bracket_reads = probes, events = found, "unsigned claims checked");
     Ok(())
 }
 
@@ -365,20 +457,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn archives_fail_over_in_order_and_wrap() {
+    fn archives_round_robin_and_cool_down() {
         let a = Archives::new(" wss://a , wss://b,,wss://c ");
         assert_eq!(a.urls, ["wss://a", "wss://b", "wss://c"]);
-        a.fail_over(0);
-        assert_eq!(a.current.load(Ordering::Relaxed), 1);
-        a.fail_over(0); // stale: another worker already moved on
-        assert_eq!(a.current.load(Ordering::Relaxed), 1);
+        assert_eq!([a.pick(), a.pick(), a.pick(), a.pick()], [0, 1, 2, 0]);
         a.fail_over(1);
-        a.fail_over(2);
-        assert_eq!(a.current.load(Ordering::Relaxed), 0);
+        assert_eq!([a.pick(), a.pick(), a.pick()], [2, 2, 0]); // 1 is cooling down: its turn goes to 2
+        // All cooling: the one that recovers first (set directly: fail_over calls land in the same ms).
+        let soon = a.now_ms() + 60_000;
+        a.cool_until[0].store(soon + 2, Ordering::Relaxed);
+        a.cool_until[1].store(soon, Ordering::Relaxed);
+        a.cool_until[2].store(soon + 1, Ordering::Relaxed);
+        assert_eq!(a.pick(), 1);
         // Try the other endpoints quickly, back off once all were tried.
         assert_eq!(a.wait(0), Duration::from_secs(1));
         assert_eq!(a.wait(1), Duration::from_secs(1));
         assert_eq!(a.wait(2), Duration::from_secs(backoff_secs(0)));
-        assert_eq!(Archives::new("wss://a").wait(0), Duration::from_secs(backoff_secs(0)));
+        let one = Archives::new("wss://a");
+        one.fail_over(0);
+        assert_eq!(one.pick(), 0);
+        assert_eq!(one.wait(0), Duration::from_secs(backoff_secs(0)));
     }
 }

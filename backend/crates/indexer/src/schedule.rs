@@ -84,44 +84,6 @@ pub fn due_snapshot(last_ms: Option<u64>, now_ms: u64) -> Option<SnapshotKind> {
     }
 }
 
-/// One historical point of a validator's cumulative claimed amount (RAO).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CumPoint {
-    pub block: u32,
-    pub ts_ms: u64,
-    pub claimed_cum: u64,
-}
-
-/// The basket bookkeeping value changed somewhere in `(after_block, at_block]`.
-/// This is only a *candidate*: stake changes move it too, so a claim must be
-/// confirmed with the block's events (which also carry the real TAO amount).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ChangeWindow {
-    pub after_block: u32,
-    pub at_block: u32,
-    pub ts_ms: u64,
-    pub amount_rao: u64,
-    pub window_days: f64,
-}
-
-/// Windows between consecutive snapshots where `BasketClaimed` changed.
-/// Points must be sorted by block.
-pub fn change_windows(points: &[CumPoint]) -> Vec<ChangeWindow> {
-    points
-        .windows(2)
-        .filter_map(|w| {
-            let (a, b) = (w[0], w[1]);
-            (b.claimed_cum != a.claimed_cum).then(|| ChangeWindow {
-                after_block: a.block,
-                at_block: b.block,
-                ts_ms: b.ts_ms,
-                amount_rao: b.claimed_cum.abs_diff(a.claimed_cum),
-                window_days: (b.block - a.block) as f64 / BLOCKS_PER_DAY as f64,
-            })
-        })
-        .collect()
-}
-
 /// Archive errors worth retrying (rate limit, timeouts, dropped connections).
 pub fn is_transient(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
@@ -180,19 +142,6 @@ mod tests {
         let next_day = (t / DAY_MS + 1) * DAY_MS;
         assert_eq!(due_snapshot(Some(next_day - 1), next_day), Some(SnapshotKind::Daily));
         assert_eq!(due_snapshot(Some(t), t - 1), None);
-    }
-
-    #[test]
-    fn change_windows_from_bookkeeping_changes() {
-        let p = |block, cum| CumPoint { block, ts_ms: block as u64, claimed_cum: cum };
-        // Real values from finney: the bookkeeping jumped 40.43 τ although the claim paid 14.87 τ.
-        let pts = [p(9_516_000, 45_938_184_580), p(9_523_200, 45_938_184_580), p(9_537_600, 86_365_550_758)];
-        let c = change_windows(&pts);
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].amount_rao, 40_427_366_178);
-        assert_eq!(c[0].after_block, 9_523_200);
-        assert!((c[0].window_days - 2.0).abs() < 1e-9);
-        assert!(change_windows(&pts[..1]).is_empty());
     }
 
     #[test]

@@ -147,7 +147,7 @@ async fn process_block(
     }
 
     for (address, key) in keys {
-        let snap = match tokio::time::timeout(Duration::from_secs(30), chain.snapshot_at(block, key)).await {
+        let snap = match tokio::time::timeout(Duration::from_secs(30), chain.snapshot_at(block, key, true)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 warn!(%address, block, error = %e, "snapshot failed");

@@ -131,8 +131,8 @@ pub async fn insert_snapshot(pool: &PgPool, address: &str, kind: &str, s: &Walle
     let mut tx = pool.begin().await?;
     let t = ts(s.timestamp_ms)?;
     let inserted = sqlx::query(
-        "INSERT INTO snapshots (ts, address, block, kind, free, stake, claimable, redeemable)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+        "INSERT INTO snapshots (ts, address, block, kind, free, stake, claimable, redeemable, nonce)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
     )
     .bind(t)
     .bind(address)
@@ -142,6 +142,7 @@ pub async fn insert_snapshot(pool: &PgPool, address: &str, kind: &str, s: &Walle
     .bind(rao_to_tao(s.stake_rao()))
     .bind(s.claimable_rao.map(tao))
     .bind(s.redeemable_rao().map(tao))
+    .bind(s.nonce as i64)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -314,8 +315,11 @@ pub async fn requeue(pool: &PgPool, address: &str) -> Result<()> {
 pub async fn next_job(pool: &PgPool) -> Result<Option<Job>> {
     let row: Option<(String, String)> = sqlx::query_as(
         "UPDATE backfill_jobs SET status = 'running', updated_at = now()
-         WHERE address = (SELECT address FROM backfill_jobs WHERE status = 'queued'
-                          ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+         WHERE address = (SELECT address FROM backfill_jobs
+                          WHERE status = 'queued'
+                             -- an incomplete run (archive refused some points) retries hourly
+                             OR (status = 'error' AND plan <> 'none' AND updated_at < now() - interval '1 hour')
+                          ORDER BY status DESC, updated_at LIMIT 1 FOR UPDATE SKIP LOCKED)
          RETURNING address, plan",
     )
     .fetch_optional(pool)
@@ -384,4 +388,35 @@ pub async fn claimed_history(pool: &PgPool, address: &str) -> Result<Vec<(String
     .bind(address)
     .fetch_all(pool)
     .await?)
+}
+
+/// Per stored snapshot: block, nonce (`None` for rows stored before it was recorded) and free TAO.
+pub async fn account_points(pool: &PgPool, address: &str) -> Result<Vec<(i64, Option<i64>, Decimal)>> {
+    Ok(sqlx::query_as("SELECT DISTINCT ON (block) block, nonce, free FROM snapshots WHERE address = $1 ORDER BY block")
+        .bind(address)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Record the nonce of an older snapshot row (read once, then reused by later runs).
+pub async fn set_snapshot_nonce(pool: &PgPool, address: &str, block: u32, nonce: u32) -> Result<()> {
+    sqlx::query("UPDATE snapshots SET nonce = $3 WHERE address = $1 AND block = $2 AND nonce IS NULL")
+        .bind(address)
+        .bind(block as i64)
+        .bind(nonce as i64)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Oldest block the event search starts from, once the walk back reached dTAO.
+pub async fn job_from_block(pool: &PgPool, address: &str) -> Result<Option<u32>> {
+    let b: Option<i64> =
+        sqlx::query_scalar("SELECT from_block FROM backfill_jobs WHERE address = $1").bind(address).fetch_optional(pool).await?.flatten();
+    Ok(b.map(|b| b as u32))
+}
+
+pub async fn set_job_from_block(pool: &PgPool, address: &str, block: u32) -> Result<()> {
+    sqlx::query("UPDATE backfill_jobs SET from_block = $2 WHERE address = $1").bind(address).bind(block as i64).execute(pool).await?;
+    Ok(())
 }
