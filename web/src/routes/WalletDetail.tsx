@@ -82,7 +82,7 @@ export function WalletDetail() {
   if (d.isPending) return <Page title="Wallet"><Loading /></Page>;
   if (d.isError) return <Page title="Wallet"><ErrorBox error={d.error} /><Link to="/wallets">all wallets</Link></Page>;
 
-  const { wallet: w, positions, backfill } = d.data;
+  const { wallet: w, positions } = d.data;
   const total = (num(w.free) ?? 0) + (num(w.stake) ?? 0) + (num(w.claimable) ?? 0);
   const ch = signed(w.change_24h);
   const stakeSum = positions.reduce((a, p) => a + (num(p.value_tao) ?? 0), 0) || 1;
@@ -124,7 +124,9 @@ export function WalletDetail() {
           </button>
           <a className="btn btn-link" href={`https://taostats.io/account/${w.address}`} target="_blank" rel="noreferrer">explorer ↗</a>
           <span className="dim small">
-            updated {block(w.block)} · history {w.history_status === 'running' || w.history_status === 'pending' ? `syncing ${w.history_progress}%${backfill ? ` (${backfill.done}/${backfill.total})` : ''}` : w.history_status}
+            updated {block(w.block)}
+            {w.history_status === 'running' || w.history_status === 'pending' ? <span className="info"> · syncing {w.history_progress}%</span> : null}
+            {w.history_status === 'error' ? ' · history incomplete, retrying' : null}
           </span>
         </section>
 

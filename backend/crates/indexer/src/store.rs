@@ -302,17 +302,36 @@ pub struct Job {
 /// Jobs left `running` by a previous indexer process were interrupted: queue them again.
 /// Call once at startup, before any worker takes a job (only one indexer runs at a time).
 pub async fn requeue_interrupted(pool: &PgPool) -> Result<u64> {
-    Ok(sqlx::query("UPDATE backfill_jobs SET status = 'queued' WHERE status = 'running'").execute(pool).await?.rows_affected())
+    let n = sqlx::query("UPDATE backfill_jobs SET status = 'queued' WHERE status = 'running'").execute(pool).await?.rows_affected();
+    sync_wallet_status(pool).await?;
+    Ok(n)
+}
+
+/// Mirror job states onto wallets: a queued job reads as `pending` (syncing, 0 %), a running one
+/// keeps its progress, a finished one its result.
+pub async fn sync_wallet_status(pool: &PgPool) -> Result<()> {
+    sqlx::query(
+        "UPDATE wallets w SET history_status = CASE j.status WHEN 'queued' THEN 'pending' ELSE j.status END,
+                history_progress = CASE j.status WHEN 'done' THEN 100 WHEN 'queued' THEN 0 ELSE w.history_progress END
+         FROM backfill_jobs j
+         WHERE j.address = w.address AND j.status IN ('queued', 'done', 'error')
+           AND w.history_status IS DISTINCT FROM (CASE j.status WHEN 'queued' THEN 'pending' ELSE j.status END)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Put a job taken by a worker back in the queue (e.g. no archive reachable).
 pub async fn requeue(pool: &PgPool, address: &str) -> Result<()> {
     sqlx::query("UPDATE backfill_jobs SET status = 'queued' WHERE address = $1 AND status = 'running'").bind(address).execute(pool).await?;
-    Ok(())
+    sync_wallet_status(pool).await
 }
 
 /// Claim the next queued job. A `running` job belongs to a worker and is never handed out twice.
 pub async fn next_job(pool: &PgPool) -> Result<Option<Job>> {
+    // Jobs queued from elsewhere (a new wallet, by hand) show as pending rather than a stale state.
+    sync_wallet_status(pool).await?;
     let row: Option<(String, String)> = sqlx::query_as(
         "UPDATE backfill_jobs SET status = 'running', updated_at = now()
          WHERE address = (SELECT address FROM backfill_jobs
@@ -324,17 +343,30 @@ pub async fn next_job(pool: &PgPool) -> Result<Option<Job>> {
     )
     .fetch_optional(pool)
     .await?;
+    if let Some((address, _)) = &row {
+        job_progress(pool, address, 0).await?;
+        // Taken jobs restart from 0 %: write it even when `done` already read 0.
+        sqlx::query("UPDATE wallets SET history_status = 'running', history_progress = 0 WHERE address = $1")
+            .bind(address)
+            .execute(pool)
+            .await?;
+    }
     Ok(row.map(|(address, plan)| Job { address, plan }))
 }
 
-pub async fn job_progress(pool: &PgPool, address: &str, done: i32, total: i32) -> Result<()> {
-    let pct = if total == 0 { 100 } else { done * 100 / total };
-    sqlx::query("UPDATE backfill_jobs SET done = $2, total = $3, updated_at = now() WHERE address = $1")
-        .bind(address)
-        .bind(done)
-        .bind(total)
-        .execute(pool)
-        .await?;
+/// Overall progress of a running job, in percent across all its passes (`done` of `total` = 100).
+/// Writes and notifies only when the percentage changes.
+pub async fn job_progress(pool: &PgPool, address: &str, pct: i32) -> Result<()> {
+    let changed =
+        sqlx::query("UPDATE backfill_jobs SET done = $2, total = 100, updated_at = now() WHERE address = $1 AND done IS DISTINCT FROM $2")
+            .bind(address)
+            .bind(pct)
+            .execute(pool)
+            .await?
+            .rows_affected();
+    if changed == 0 {
+        return Ok(());
+    }
     sqlx::query("UPDATE wallets SET history_status = 'running', history_progress = $2 WHERE address = $1")
         .bind(address)
         .bind(pct)

@@ -193,6 +193,16 @@ fn is_dead_connection(err: &str) -> bool {
     e.contains("restart required") || e.contains("background task closed") || e.contains("connection closed")
 }
 
+/// Overall progress (%) where each pass starts: snapshots, account changes, basket claims,
+/// pre-basket root claims; the job reports 100 only when it ends.
+const STAGES: [i32; 5] = [0, 40, 70, 75, 99];
+
+/// Progress `done` of `total` through pass `i` (0-based), as an overall percentage.
+fn stage(i: usize, done: i32, total: i32) -> i32 {
+    let (from, to) = (STAGES[i], STAGES[i + 1]);
+    if total <= 0 { from } else { from + (to - from) * done.clamp(0, total) / total }
+}
+
 /// Retry transient archive errors, failing over between endpoints; `Ok(None)` = pre-dTAO block.
 async fn snapshot_with_retry(archives: &Archives, block: u32, key: &chain::AccountId32, basket: bool) -> Result<Option<WalletSnapshot>> {
     let mut timeouts = 0;
@@ -282,10 +292,10 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
                 skipped += 1;
             }
         }
-        store::job_progress(pool, &job.address, done, total).await?;
+        store::job_progress(pool, &job.address, stage(0, done, total)).await?;
         tokio::time::sleep(PAUSE).await;
     }
-    store::job_progress(pool, &job.address, total, total).await?;
+    store::job_progress(pool, &job.address, STAGES[1]).await?;
     if let Some(p) = pre.or(floor) {
         floor = Some(match dtao_floor(pool, archives, &job.address, &key, p, head).await {
             Ok(f) => f,
@@ -299,7 +309,9 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
     }
 
     let read = derive_events(pool, archives, &job.address, &key, head, floor).await?;
+    store::job_progress(pool, &job.address, STAGES[2]).await?;
     let read = derive_claims(pool, archives, &job.address, &key, &read).await?;
+    store::job_progress(pool, &job.address, STAGES[3]).await?;
     derive_root_claims(pool, archives, &job.address, &key, read, floor).await?;
     if skipped > 0 {
         anyhow::bail!("{skipped} history points unreadable on the archive now; retrying later");
@@ -382,7 +394,9 @@ async fn derive_events(
     let mut read = known.clone();
     let (mut changed, mut stored, mut failed) = (0usize, 0usize, 0usize);
     let mut prev: Option<(u32, AccountState)> = None;
-    for (at, state) in points {
+    let n = points.len() as i32;
+    for (i, (at, state)) in points.into_iter().enumerate() {
+        store::job_progress(pool, address, stage(1, i as i32, n)).await?;
         let state = match state {
             Some(s) => s,
             None => match retry!(archives, |c| c.account_at(at, key)) {
@@ -530,10 +544,13 @@ async fn derive_root_claims(
         held.entry(hk).or_default().insert(b as u32);
     }
     let (mut probes, mut claims, mut failed) = (0usize, 0usize, 0usize);
+    let (steps, mut step) = ((held.len() * blocks.len().saturating_sub(1)) as i32, 0i32);
     for (hk, at) in &held {
         let hotkey = chain::parse_address(hk)?;
         let mut shares: BTreeMap<u32, chain::PoolValue> = BTreeMap::new();
         for w in blocks.windows(2) {
+            store::job_progress(pool, address, stage(3, step, steps)).await?;
+            step += 1;
             let (lo, hi) = (w[0], w[1]);
             if !at.contains(&lo) && !at.contains(&hi) {
                 continue;
@@ -611,6 +628,15 @@ async fn derive_root_claims(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_cover_the_whole_run() {
+        assert_eq!(stage(0, 0, 318), 0);
+        assert_eq!(stage(0, 318, 318), 40);
+        assert_eq!(stage(1, 5, 10), 55);
+        assert_eq!(stage(3, 0, 0), 75);
+        assert_eq!(stage(3, 7, 7), 99);
+    }
 
     #[test]
     fn archives_round_robin_and_cool_down() {

@@ -91,11 +91,11 @@ function Progress({ address, onAnother }: { address: string; onAnother: () => vo
   const d = useQuery({ queryKey: ['wallet', address], queryFn: () => getJson<WalletDetail>(`/api/wallets/${address}`), refetchInterval: 5000 });
   const w = d.data?.wallet;
   const b = d.data?.backfill;
-  const pctDone = b ? (b.total ? Math.round((b.done / b.total) * 100) : 0) : w?.history_status === 'done' || w?.history_status === 'skipped' ? 100 : 0;
+  const pctDone = b ? (b.status === 'done' ? 100 : b.total ? Math.round((b.done / b.total) * 100) : 0) : w?.history_status === 'done' || w?.history_status === 'skipped' ? 100 : 0;
   const steps: [string, string, boolean][] = [
     ['Validate address & checksum', 'server-side SS58 decode', true],
     ['Read current balances', w?.block ? `block #${w.block.toLocaleString('en-US')}` : 'waiting for the next block…', !!w?.block],
-    ['Load history', b ? `${b.done} / ${b.total} snapshots · ${b.status}` : w?.history_status === 'skipped' ? 'skipped' : 'shared with another user or queued', b?.status === 'done' || w?.history_status === 'done' || w?.history_status === 'skipped'],
+    ['Load history', b ? `${b.status === 'done' ? 100 : b.done}% · ${b.status}` : w?.history_status === 'skipped' ? 'skipped' : 'shared with another user or queued', b?.status === 'done' || w?.history_status === 'done' || w?.history_status === 'skipped'],
     ['Find claims', 'confirmed from on-chain events after history loads', b?.status === 'done' || w?.history_status === 'done'],
   ];
   return (
