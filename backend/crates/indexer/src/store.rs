@@ -407,11 +407,11 @@ pub async fn event_blocks(pool: &PgPool, address: &str) -> Result<std::collectio
         "SELECT block FROM events WHERE address = $1 AND source = 'event'
          UNION SELECT block FROM backfill_read WHERE address = $1",
     )
-        .bind(address)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .collect())
+    .bind(address)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect())
 }
 
 /// Per-hotkey cumulative-claimed history for a wallet, sorted by block.
@@ -447,9 +447,9 @@ pub async fn derived_blocks(pool: &PgPool, address: &str) -> Result<Vec<i64>> {
         "SELECT block FROM events WHERE address = $1 AND source = 'snapshot_diff'
          UNION SELECT block FROM backfill_read WHERE address = $1",
     )
-        .bind(address)
-        .fetch_all(pool)
-        .await?)
+    .bind(address)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// A wallet action read off a state change rather than an event (pre-dTAO).
