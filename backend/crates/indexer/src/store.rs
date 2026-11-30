@@ -403,7 +403,10 @@ pub async fn stored_blocks(pool: &PgPool, address: &str) -> Result<std::collecti
 
 /// Blocks whose events are already stored for this wallet.
 pub async fn event_blocks(pool: &PgPool, address: &str) -> Result<std::collections::HashSet<i64>> {
-    Ok(sqlx::query_scalar::<_, i64>("SELECT DISTINCT block FROM events WHERE address = $1 AND source = 'event'")
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT block FROM events WHERE address = $1 AND source = 'event'
+         UNION SELECT block FROM backfill_read WHERE address = $1",
+    )
         .bind(address)
         .fetch_all(pool)
         .await?
@@ -427,9 +430,23 @@ pub async fn wallet_hotkeys(pool: &PgPool, address: &str) -> Result<Vec<String>>
     Ok(sqlx::query_scalar("SELECT DISTINCT hotkey FROM position_snapshots WHERE address = $1").bind(address).fetch_all(pool).await?)
 }
 
+/// Remember that `block` was read for the wallet, so later runs skip it even when it held
+/// nothing to store (e.g. only a fee): re-reading old blocks' events is what archives throttle.
+pub async fn mark_read(pool: &PgPool, address: &str, block: u32) -> Result<()> {
+    sqlx::query("INSERT INTO backfill_read (address, block) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(address)
+        .bind(block as i64)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Blocks whose activity was already read off the state (pre-dTAO, pass 2b).
 pub async fn derived_blocks(pool: &PgPool, address: &str) -> Result<Vec<i64>> {
-    Ok(sqlx::query_scalar("SELECT DISTINCT block FROM events WHERE address = $1 AND source = 'snapshot_diff'")
+    Ok(sqlx::query_scalar(
+        "SELECT block FROM events WHERE address = $1 AND source = 'snapshot_diff'
+         UNION SELECT block FROM backfill_read WHERE address = $1",
+    )
         .bind(address)
         .fetch_all(pool)
         .await?)

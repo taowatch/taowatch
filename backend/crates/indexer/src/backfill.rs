@@ -458,6 +458,7 @@ async fn derive_pre_dtao_events(pool: &PgPool, archives: &Archives, address: &st
                 Ok((ts_ms, events)) => {
                     stored += events.len();
                     store::insert_state_events(pool, address, b, ts_ms, &events).await?;
+                    store::mark_read(pool, address, b).await?;
                 }
                 Err(e) => {
                     warn!(%address, block = b, error = %format!("{e:#}"), "pre-dTAO change unreadable, skipped");
@@ -510,6 +511,7 @@ async fn read_events(pool: &PgPool, archives: &Archives, address: &str, key: &ch
     match retry!(archives, |c| c.wallet_events(block, &wallet)) {
         Ok((ts_ms, events)) => {
             store::insert_events(pool, block, ts_ms, &events).await?;
+            store::mark_read(pool, address, block).await?;
             Ok((true, events.len()))
         }
         Err(e) => {
