@@ -58,7 +58,7 @@ export function Activity() {
     <>
       <Page
         title="Activity"
-        sub="Claims are confirmed from BasketClaimed events. Stake and transfer events are recorded from the moment a wallet is tracked."
+        sub="Claims, stakes and transfers are read from the chain back to when the wallet first existed. Before dTAO (Feb 2025) stakes and transfers are read off balance changes, as that era's events do not name the wallet."
         actions={
           <>
             <label className="row dim">

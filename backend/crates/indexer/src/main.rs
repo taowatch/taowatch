@@ -102,6 +102,24 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("predtao") => {
+            let usage = "usage: indexer predtao <block> <ss58> [--archive]";
+            let block: u32 = args.get(1).context(usage)?.parse()?;
+            let key = chain::parse_address(args.get(2).context(usage)?)?;
+            let chain = Chain::connect(&rpc_url()).await?;
+            let (s, total) = chain.pre_dtao_snapshot_at(block, &key, &[]).await?;
+            println!(
+                "block #{block} at {} ms nonce {} free {} TAO, TotalColdkeyStake {} TAO",
+                s.timestamp_ms,
+                s.nonce,
+                s.free_rao as f64 / 1e9,
+                total as f64 / 1e9
+            );
+            for p in &s.positions {
+                println!("  {} {} TAO", p.hotkey, p.amount_rao as f64 / 1e9);
+            }
+            Ok(())
+        }
         Some("root") => {
             let usage = "usage: indexer root <block> <hotkey> <coldkey> [--archive]";
             let block: u32 = args.get(1).context(usage)?.parse()?;

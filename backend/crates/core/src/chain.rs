@@ -420,6 +420,65 @@ impl Chain {
         bisect_changes(from, s_from, to, s_to, |b| self.account_at(b, coldkey)).await
     }
 
+    /// Wallet state before dTAO, from raw storage only (no runtime API existed for it): free
+    /// balance, nonce and TAO staked per hotkey (`Stake(hotkey, coldkey)`, all as root, netuid 0).
+    /// Hotkeys come from `StakingHotkeys` where the runtime has it, plus `known` (hotkeys seen
+    /// in other snapshots). Also returns `TotalColdkeyStake`, to tell whether a hotkey is missing.
+    pub async fn pre_dtao_snapshot_at(&self, block: u32, coldkey: &AccountId32, known: &[AccountId32]) -> Result<(WalletSnapshot, u64)> {
+        let account = self.account_at(block, coldkey).await?;
+        let timestamp_ms = self.timestamp_at(block).await?;
+        let mut hotkeys = self.staking_hotkeys_at(block, coldkey).await?;
+        for h in known {
+            if !hotkeys.iter().any(|x| x.0 == h.0) {
+                hotkeys.push(*h);
+            }
+        }
+        let mut positions = Vec::new();
+        for hotkey in hotkeys {
+            let amount_rao = self.pre_dtao_stake_at(block, &hotkey, coldkey).await?;
+            if amount_rao > 0 {
+                positions.push(Position { hotkey, netuid: ROOT, amount_rao, pool: None });
+            }
+        }
+        let total = self.total_coldkey_stake_at(block, coldkey).await?;
+        let snap = WalletSnapshot {
+            block,
+            timestamp_ms,
+            free_rao: account.free_rao,
+            nonce: account.nonce,
+            positions,
+            claimable_rao: None,
+            previews: Vec::new(),
+            claimed_rao: Vec::new(),
+        };
+        Ok((snap, total))
+    }
+
+    /// Pre-dTAO `Stake(hotkey, coldkey)`: TAO staked (Blake2_128Concat hotkey, Identity coldkey).
+    pub async fn pre_dtao_stake_at(&self, block: u32, hotkey: &AccountId32, coldkey: &AccountId32) -> Result<u64> {
+        let key = storage_key("Stake", &[blake2_128_concat(&hotkey.0), coldkey.0.to_vec()].concat());
+        Ok(match self.raw_storage(block, key).await? {
+            Some(v) => u64::from_le_bytes(v.get(..8).context("Stake: short value")?.try_into()?),
+            None => 0,
+        })
+    }
+
+    /// Pre-dTAO `TotalColdkeyStake(coldkey)` (Identity key).
+    pub async fn total_coldkey_stake_at(&self, block: u32, coldkey: &AccountId32) -> Result<u64> {
+        Ok(match self.raw_storage(block, storage_key("TotalColdkeyStake", &coldkey.0)).await? {
+            Some(v) => u64::from_le_bytes(v.get(..8).context("TotalColdkeyStake: short value")?.try_into()?),
+            None => 0,
+        })
+    }
+
+    /// `StakingHotkeys(coldkey)` (Blake2_128Concat key, `Vec<AccountId>`); empty where absent.
+    pub async fn staking_hotkeys_at(&self, block: u32, coldkey: &AccountId32) -> Result<Vec<AccountId32>> {
+        match self.raw_storage(block, storage_key("StakingHotkeys", &blake2_128_concat(&coldkey.0))).await? {
+            Some(v) => decode_accounts(&v),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Block time (ms) by a raw read of `Timestamp.Now`.
     pub async fn timestamp_at(&self, block: u32) -> Result<u64> {
         let key = [sp_crypto_hashing::twox_128(b"Timestamp"), sp_crypto_hashing::twox_128(b"Now")].concat();
@@ -501,6 +560,19 @@ fn decode_account(v: &[u8]) -> Result<AccountState> {
 }
 
 const ROOT: u16 = 0;
+
+/// SCALE `Vec<AccountId32>`: a compact length, then 32 bytes each.
+fn decode_accounts(v: &[u8]) -> Result<Vec<AccountId32>> {
+    let first = *v.first().context("empty Vec")?;
+    let (n, skip) = match first & 3 {
+        0 => ((first >> 2) as usize, 1),
+        1 => ((u16::from_le_bytes(v.get(..2).context("short compact")?.try_into()?) >> 2) as usize, 2),
+        2 => ((u32::from_le_bytes(v.get(..4).context("short compact")?.try_into()?) >> 2) as usize, 4),
+        _ => anyhow::bail!("compact length too large"),
+    };
+    let body = v.get(skip..skip + 32 * n).context("Vec<AccountId32>: short value")?;
+    Ok(body.as_chunks::<32>().0.iter().map(|c| AccountId32(*c)).collect())
+}
 
 /// `twox128(SubtensorModule) ++ twox128(item) ++ tail`. Built by hand because some items
 /// read here (`Alpha`, `TotalHotkeyShares`) only exist in older runtimes' metadata.
@@ -806,6 +878,18 @@ mod bisect_tests {
         v[16..32].copy_from_slice(&664_500_314u128.to_le_bytes());
         assert_eq!(decode_account(&v).unwrap(), AccountState { nonce: 38, free_rao: 664_500_314 });
         assert!(decode_account(&v[..20]).is_err());
+    }
+
+    #[test]
+    fn decodes_account_vectors() {
+        let mut v = vec![2 << 2];
+        v.extend([1u8; 32]);
+        v.extend([2u8; 32]);
+        let got = decode_accounts(&v).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].0, [2u8; 32]);
+        assert!(decode_accounts(&v[..40]).is_err());
+        assert_eq!(decode_accounts(&[0]).unwrap().len(), 0);
     }
 
     #[test]

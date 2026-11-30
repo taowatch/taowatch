@@ -238,10 +238,12 @@ async fn snapshot_with_retry(archives: &Archives, block: u32, key: &chain::Accou
     anyhow::bail!("gave up on block {block} after {MAX_ATTEMPTS} attempts")
 }
 
-/// One wallet, back to dTAO launch, in three passes that each read only what changed:
-/// 1. snapshots at the plan's points (daily, then weekly), for the value history;
+/// One wallet, back to when it first existed, in passes that each read only what changed:
+/// 1. snapshots at the plan's points (daily, then weekly), for the value history; before dTAO
+///    launch they are read from raw storage (TAO staked per hotkey, free balance);
 /// 2. events at every block where the coldkey's account changed (nonce or free balance), found
-///    by bisecting between those snapshots: stakes, unstakes, moves, transfers, manual claims;
+///    by bisecting between those snapshots: stakes, unstakes, moves, transfers, manual claims
+///    (before dTAO, read off the state change instead, since those events lack the coldkey);
 /// 3. claims nobody signed in the basket era: `BasketClaimed` changes pass 2 does not explain;
 /// 4. automatic root claims before the basket (old runtimes): root share changes, priced from
 ///    the root stake they added since their event has no amount.
@@ -308,6 +310,13 @@ async fn process(pool: &PgPool, archives: &Archives, job: &store::Job) -> Result
         });
     }
 
+    if let Some(f) = floor {
+        skipped += pre_dtao_history(pool, archives, &job.address, &key, head, f, &plan_days(plan), &stored).await?;
+    }
+
+    if let Some(f) = floor {
+        derive_pre_dtao_events(pool, archives, &job.address, &key, f).await?;
+    }
     let read = derive_events(pool, archives, &job.address, &key, head, floor).await?;
     store::job_progress(pool, &job.address, STAGES[2]).await?;
     let read = derive_claims(pool, archives, &job.address, &key, &read).await?;
@@ -343,6 +352,152 @@ async fn dtao_floor(pool: &PgPool, archives: &Archives, address: &str, key: &cha
         Err(e) => warn!(%address, block = hi, error = %format!("{e:#}"), "launch snapshot unreadable"),
     }
     Ok(lo)
+}
+
+/// Below this (0.01 TAO) a free-balance change in a signed block is its fee, not a transfer.
+const DUST_RAO: i128 = 10_000_000;
+
+/// Pass 1b: weekly points before dTAO launch, newest first from the last pre-dTAO block, until
+/// the wallet did not exist yet (no nonce, balance or stake). Raw reads only: cheap, unthrottled.
+/// Returns how many points the archive refused (retried on the next run).
+#[allow(clippy::too_many_arguments)]
+async fn pre_dtao_history(
+    pool: &PgPool,
+    archives: &Archives,
+    address: &str,
+    key: &chain::AccountId32,
+    head: u32,
+    floor: u32,
+    days: &[u32],
+    stored: &std::collections::HashSet<i64>,
+) -> Result<u32> {
+    let mut known = Vec::new();
+    for hk in store::wallet_hotkeys(pool, address).await? {
+        known.push(chain::parse_address(&hk)?);
+    }
+    let mut points = vec![(floor, 0i64)];
+    points.extend(days.iter().filter_map(|d| block_for_day(head, *d).filter(|b| *b < floor).map(|b| (b, point_tolerance(*d) as i64))));
+    let (mut taken, mut skipped) = (0usize, 0u32);
+    for (block, near) in points {
+        if stored.iter().any(|b| (b - block as i64).abs() < near.max(1)) {
+            continue;
+        }
+        match retry!(archives, |c| c.pre_dtao_snapshot_at(block, key, &known)) {
+            Ok((s, total)) => {
+                if s.nonce == 0 && s.free_rao == 0 && total == 0 {
+                    info!(%address, block, "before the wallet existed, pre-dTAO history complete");
+                    break;
+                }
+                if s.stake_rao() < total as u128 {
+                    warn!(%address, block, total, found = %s.stake_rao(), "stake on a hotkey not found");
+                }
+                for p in &s.positions {
+                    if !known.iter().any(|k| k.0 == p.hotkey.0) {
+                        known.push(p.hotkey);
+                    }
+                }
+                store::insert_snapshot(pool, address, "backfill", &s).await?;
+                taken += 1;
+            }
+            Err(e) => {
+                warn!(%address, block, error = %format!("{e:#}"), "pre-dTAO point skipped, retried on the next run");
+                skipped += 1;
+            }
+        }
+        tokio::time::sleep(PAUSE / 4).await;
+    }
+    info!(%address, points = taken, skipped, "pre-dTAO history backfilled");
+    Ok(skipped)
+}
+
+/// Pass 2b: the wallet's activity before dTAO, at every block where its account changed (found
+/// as in pass 2). Stake events of that era name only the hotkey, so each block is read off the
+/// state instead: per hotkey, the stake just before and at it, and the free balance. In a block
+/// the wallet signed, a stake change is a stake / unstake and the rest of the free-balance change
+/// (beyond the fee) a transfer; an unsigned rise of the free balance is a transfer in. Stored with
+/// source `snapshot_diff`.
+async fn derive_pre_dtao_events(pool: &PgPool, archives: &Archives, address: &str, key: &chain::AccountId32, floor: u32) -> Result<()> {
+    let mut hotkeys = Vec::new();
+    for hk in store::wallet_hotkeys(pool, address).await? {
+        hotkeys.push(chain::parse_address(&hk)?);
+    }
+    let done: HashSet<u32> = store::derived_blocks(pool, address).await?.into_iter().map(|b| b as u32).collect();
+    let mut points = Vec::new();
+    for (block, nonce, free) in store::account_points(pool, address).await? {
+        let (block, Some(nonce)) = (block as u32, nonce) else { continue };
+        if block <= floor {
+            points.push((
+                block,
+                AccountState { nonce: nonce as u32, free_rao: (free * Decimal::from(1_000_000_000u64)).to_u128().unwrap_or(0) },
+            ));
+        }
+    }
+    let (mut changed, mut stored, mut failed) = (0usize, 0usize, 0usize);
+    for w in points.windows(2) {
+        let ((lo, s_lo), (hi, s_hi)) = (w[0], w[1]);
+        if s_lo == s_hi {
+            continue;
+        }
+        let blocks = match retry!(archives, |c| c.account_change_blocks(key, lo, s_lo, hi, s_hi)) {
+            Ok(b) => b,
+            Err(e) => {
+                warn!(%address, from = lo, to = hi, error = %format!("{e:#}"), "account changes unreadable, stretch skipped");
+                failed += 1;
+                continue;
+            }
+        };
+        for b in blocks {
+            changed += 1;
+            if done.contains(&b) {
+                continue;
+            }
+            match retry!(archives, |c| state_events(c, b, key, &hotkeys)) {
+                Ok((ts_ms, events)) => {
+                    stored += events.len();
+                    store::insert_state_events(pool, address, b, ts_ms, &events).await?;
+                }
+                Err(e) => {
+                    warn!(%address, block = b, error = %format!("{e:#}"), "pre-dTAO change unreadable, skipped");
+                    failed += 1;
+                }
+            }
+        }
+        tokio::time::sleep(PAUSE / 4).await;
+    }
+    info!(%address, changed_blocks = changed, events = stored, unreadable = failed, "pre-dTAO activity backfilled");
+    Ok(())
+}
+
+/// What the wallet did in `block`, from the state just before and at it (see pass 2b).
+async fn state_events(
+    c: &Chain,
+    block: u32,
+    key: &chain::AccountId32,
+    hotkeys: &[chain::AccountId32],
+) -> Result<(u64, Vec<store::StateEvent>)> {
+    let (before, after) = (c.account_at(block - 1, key).await?, c.account_at(block, key).await?);
+    let ts_ms = c.timestamp_at(block).await?;
+    let signed = after.nonce > before.nonce;
+    let mut out = Vec::new();
+    let mut staked: i128 = 0;
+    if signed {
+        for hk in hotkeys {
+            let d = c.pre_dtao_stake_at(block, hk, key).await? as i128 - c.pre_dtao_stake_at(block - 1, hk, key).await? as i128;
+            if d != 0 {
+                staked += d;
+                let kind = if d > 0 { "stake_added" } else { "stake_removed" };
+                out.push(store::StateEvent { kind, hotkey: Some(hk.to_string()), rao: d.unsigned_abs() as u64 });
+            }
+        }
+    }
+    // Free-balance change not explained by stake moving in or out of it.
+    let rest = after.free_rao as i128 - before.free_rao as i128 + staked;
+    if rest > DUST_RAO || (!signed && rest > 0) {
+        out.push(store::StateEvent { kind: "transfer_in", hotkey: None, rao: rest as u64 });
+    } else if signed && rest < -DUST_RAO {
+        out.push(store::StateEvent { kind: "transfer_out", hotkey: None, rao: rest.unsigned_abs() as u64 });
+    }
+    Ok((ts_ms, out))
 }
 
 /// Read and store the wallet's events in `block`; `false` if the block cannot be decoded (an

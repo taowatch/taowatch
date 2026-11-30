@@ -422,6 +422,47 @@ pub async fn claimed_history(pool: &PgPool, address: &str) -> Result<Vec<(String
     .await?)
 }
 
+/// Every hotkey the wallet ever held stake on, in any stored snapshot.
+pub async fn wallet_hotkeys(pool: &PgPool, address: &str) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar("SELECT DISTINCT hotkey FROM position_snapshots WHERE address = $1").bind(address).fetch_all(pool).await?)
+}
+
+/// Blocks whose activity was already read off the state (pre-dTAO, pass 2b).
+pub async fn derived_blocks(pool: &PgPool, address: &str) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar("SELECT DISTINCT block FROM events WHERE address = $1 AND source = 'snapshot_diff'")
+        .bind(address)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// A wallet action read off a state change rather than an event (pre-dTAO).
+pub struct StateEvent {
+    pub kind: &'static str,
+    pub hotkey: Option<String>,
+    pub rao: u64,
+}
+
+pub async fn insert_state_events(pool: &PgPool, address: &str, block: u32, ts_ms: u64, events: &[StateEvent]) -> Result<()> {
+    let t = ts(ts_ms)?;
+    for (i, e) in events.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO events (block, idx, ts, address, kind, hotkey, netuid, amount, source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'snapshot_diff') ON CONFLICT DO NOTHING",
+        )
+        .bind(block as i64)
+        .bind(i as i32)
+        .bind(t)
+        .bind(address)
+        .bind(e.kind)
+        .bind(&e.hotkey)
+        .bind(e.hotkey.as_ref().map(|_| 0i32))
+        .bind(tao(e.rao))
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Root positions per stored snapshot: (hotkey, block) wherever the wallet held root stake.
 pub async fn root_points(pool: &PgPool, address: &str) -> Result<Vec<(String, i64)>> {
     Ok(sqlx::query_as("SELECT DISTINCT hotkey, block FROM position_snapshots WHERE address = $1 AND netuid = 0 ORDER BY hotkey, block")
