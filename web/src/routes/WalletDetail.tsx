@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { getJson, postJson } from '../lib/api';
-import { bar, block, fmt, num, RANGES, short, vname, signed, tao, utc, type Range } from '../lib/format';
+import { bar, block, fmt, num, RANGES, short, vname, signed, syncLabel, tao, utc, type Range } from '../lib/format';
 import type { ClaimRow, DayPoint, WalletDetail as Detail } from '../lib/types';
 import { ChangeChart } from '../components/charts';
 import { DayTable } from './Dashboard';
@@ -125,7 +125,7 @@ export function WalletDetail() {
           <a className="btn btn-link" href={`https://taostats.io/account/${w.address}`} target="_blank" rel="noreferrer">explorer ↗</a>
           <span className="dim small">
             updated {block(w.block)}
-            {w.history_status === 'running' || w.history_status === 'pending' ? <span className="info"> · syncing {w.history_progress}%</span> : null}
+            {w.history_status === 'running' || w.history_status === 'pending' ? <span className="info"> · {syncLabel(w)}</span> : null}
             {w.history_status === 'error' ? ' · history incomplete, retrying' : null}
           </span>
         </section>

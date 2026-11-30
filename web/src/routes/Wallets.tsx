@@ -1,7 +1,7 @@
 import { Link } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import { getJson } from '../lib/api';
-import { num, short, signed, tao, utc } from '../lib/format';
+import { num, short, signed, syncLabel, tao, utc } from '../lib/format';
 import type { WalletRow } from '../lib/types';
 import { Empty, ErrorBox, Loading, Page } from '../components/ui';
 
@@ -22,7 +22,7 @@ export function Wallets() {
             return (
               <Link key={w.address} to={`/wallets/${w.address}`} className="card">
                 <span className="card-head"><span className="strong">{w.label} ›</span><span className={ch.tone}>{ch.text}</span></span>
-                <span className="dim small">{short(w.address)}{w.history_status === 'running' || w.history_status === 'pending' ? ` · syncing ${w.history_progress}%` : ''}</span>
+                <span className="dim small">{short(w.address)}{w.history_status === 'running' || w.history_status === 'pending' ? ` · ${syncLabel(w)}` : ''}</span>
                 <span className="kv">
                   <span className="dim">total</span><span className="r strong">{tao(total)}</span>
                   <span className="dim">stake</span><span className="r stake">{tao(w.stake)}</span>

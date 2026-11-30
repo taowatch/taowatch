@@ -67,3 +67,7 @@ export function checkAddress(a: string): { ok: boolean; msg: string } {
 
 export const RANGES = ['30d', '90d', '1y', 'all'] as const;
 export type Range = (typeof RANGES)[number];
+
+/** History sync state for display: queued (waiting its turn) or syncing with its overall %. */
+export const syncLabel = (w: { history_status: string; history_progress: number }) =>
+  w.history_status === 'pending' ? 'queued' : `syncing ${w.history_progress}%`;

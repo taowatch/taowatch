@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import { getJson } from '../lib/api';
-import { ago, block, fmt, num, RANGES, short, vname, signed, tao, utc, type Range } from '../lib/format';
+import { ago, block, fmt, num, RANGES, short, vname, signed, syncLabel, tao, utc, type Range } from '../lib/format';
 import type { ClaimableResponse, ClaimRow, DayPoint, Summary, WalletRow } from '../lib/types';
 import { claimRate } from '../lib/estimate';
 import { BalanceChart } from '../components/charts';
@@ -56,7 +56,7 @@ export function Dashboard() {
     <>
       <Page
         title="Portfolio"
-        sub={`${s.wallets} wallet${s.wallets === 1 ? '' : 's'} · block ${block(s.block)}${syncing.length ? ` · history syncing for ${syncing.map((w) => `${w.label} ${w.history_progress}%`).join(', ')}` : ''}`}
+        sub={`${s.wallets} wallet${s.wallets === 1 ? '' : 's'} · block ${block(s.block)}${syncing.length ? ` · history: ${syncing.map((w) => `${w.label} ${syncLabel(w)}`).join(', ')}` : ''}`}
         actions={
           <Link to="/onboarding" className="btn btn-link btn-accent">
             <kbd>a</kbd> Add wallet
@@ -148,7 +148,7 @@ export function Dashboard() {
                           </Link>
                           <div className="dim small">
                             {short(w.address)}
-                            {w.history_status === 'running' || w.history_status === 'pending' ? <span className="info"> · syncing {w.history_progress}%</span> : null}
+                            {w.history_status === 'running' || w.history_status === 'pending' ? <span className="info"> · {syncLabel(w)}</span> : null}
                           </div>
                         </td>
                         <td className="r" data-l="free">{tao(w.free, 4)}</td>
