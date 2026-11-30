@@ -385,6 +385,9 @@ async fn pre_dtao_history(
         match retry!(archives, |c| c.pre_dtao_snapshot_at(block, key, &known)) {
             Ok((s, total)) => {
                 if s.nonce == 0 && s.free_rao == 0 && total == 0 {
+                    // Kept as an empty point: the wallet's first transfer and stake are found
+                    // between it and the next one, and later runs stop here after one read.
+                    store::insert_snapshot(pool, address, "backfill", &s).await?;
                     info!(%address, block, "before the wallet existed, pre-dTAO history complete");
                     break;
                 }
