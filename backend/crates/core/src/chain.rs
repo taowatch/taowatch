@@ -420,6 +420,13 @@ impl Chain {
         bisect_changes(from, s_from, to, s_to, |b| self.account_at(b, coldkey)).await
     }
 
+    /// Block time (ms) by a raw read of `Timestamp.Now`.
+    pub async fn timestamp_at(&self, block: u32) -> Result<u64> {
+        let key = [sp_crypto_hashing::twox_128(b"Timestamp"), sp_crypto_hashing::twox_128(b"Now")].concat();
+        let v = self.raw_storage(block, key).await?.with_context(|| format!("no timestamp at {block}"))?;
+        Ok(u64::from_le_bytes(v.get(..8).context("Timestamp.Now: short value")?.try_into()?))
+    }
+
     /// The coldkey's root share entry for `hotkey` at `block`, as stored (for change detection).
     pub async fn root_shares_at(&self, block: u32, hotkey: &AccountId32, coldkey: &AccountId32) -> Result<PoolValue> {
         let tail = [blake2_128_concat(&hotkey.0), blake2_128_concat(&coldkey.0), ROOT.to_le_bytes().to_vec()].concat();

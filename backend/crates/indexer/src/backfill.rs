@@ -509,15 +509,16 @@ async fn derive_claims(
 /// The chain claimed root dividends for each staker every few days, swapped them to TAO and
 /// staked that on root, with an event that names only the coldkey. Per hotkey, the stretches
 /// between stored snapshots (up to the first basket snapshot) where the wallet's root shares
-/// changed are bisected with cheap raw reads; a block found there whose events hold such a
-/// `RootClaimed` is a claim, worth the root stake it added (read just before and at it).
+/// changed are bisected with cheap raw reads; a block found there that the wallet did not sign
+/// (or that pass 2 saw a `RootClaimed` in) is a claim, worth the root stake it added (read just
+/// before and at it).
 /// Stretches where the shares did not move cost one read per end.
 async fn derive_root_claims(
     pool: &PgPool,
     archives: &Archives,
     address: &str,
     key: &chain::AccountId32,
-    mut read: HashSet<u32>,
+    read: HashSet<u32>,
     floor: Option<u32>,
 ) -> Result<()> {
     let basket_start = store::claimed_history(pool, address).await?.iter().map(|r| r.1 as u32).min();
@@ -569,11 +570,25 @@ async fn derive_root_claims(
                 }
             };
             for b in changes {
-                if read.insert(b) {
-                    let (ok, _) = read_events(pool, archives, address, key, b).await?;
-                    failed += usize::from(!ok);
-                }
-                let Some(t) = store::unpriced_root_claim(pool, address, b).await? else { continue };
+                // Pass 2 read the events of every block the wallet signed (or got TAO in): there a
+                // claim shows as a `RootClaimed` without amount. Any other share change nobody
+                // signed is an automatic claim; its events are not read, since old blocks' event
+                // decoding is what the archive throttles hardest. Its time is one raw read.
+                let t = if read.contains(&b) {
+                    match store::unpriced_root_claim(pool, address, b).await? {
+                        Some(t) => t,
+                        None => continue,
+                    }
+                } else {
+                    match retry!(archives, |c| c.timestamp_at(b)) {
+                        Ok(ms) => store::ts(ms)?,
+                        Err(e) => {
+                            warn!(%address, block = b, error = %format!("{e:#}"), "block time unreadable, claim skipped");
+                            failed += 1;
+                            continue;
+                        }
+                    }
+                };
                 match (retry!(archives, |c| c.root_stake_at(b - 1, &hotkey, key)), retry!(archives, |c| c.root_stake_at(b, &hotkey, key))) {
                     (Ok(before), Ok(after)) if after > before => {
                         store::record_root_claim(pool, address, hk, b, t, after - before).await?;
