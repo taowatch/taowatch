@@ -100,8 +100,13 @@ export type Rule = {
   unit: 'pct' | 'tao' | 'days' | 'blocks';
   channels: string[];
   enabled: boolean;
+  /** The condition holds now (indexer's last check, every 5 minutes). */
+  active: boolean;
   created_at: string;
+  last_fired: string | null;
 };
+
+export type NotifySettings = { t69: { configured: boolean; key_hint: string | null; updated_at: string | null } };
 
 export type PasskeyInfo = { id: string; name: string; created_at: string; last_used_at: string | null };
 export type Invite = { code: string; used_by: string | null; expires_at: string; revoked_at: string | null };

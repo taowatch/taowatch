@@ -19,3 +19,4 @@ subxt.workspace = true
 subxt-rpcs.workspace = true
 scale-decode.workspace = true
 rust_decimal.workspace = true
+reqwest.workspace = true

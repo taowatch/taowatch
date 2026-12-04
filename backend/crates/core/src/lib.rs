@@ -1,6 +1,7 @@
 //! Shared code for the TaoWatch api and indexer: configuration, database access
 //! and the Subtensor chain client.
 
+pub mod alerts;
 pub mod chain;
 pub mod config;
 pub mod db;

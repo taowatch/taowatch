@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use sqlx::PgPool;
+use taowatch_core::alerts::Notifier;
 use tokio::sync::broadcast;
 use webauthn_rs::Webauthn;
 
@@ -24,6 +25,8 @@ pub struct AppState {
     pub pool: PgPool,
     pub webauthn: Arc<Webauthn>,
     pub notices: broadcast::Sender<Notice>,
+    /// Telegram delivery through t69 (test messages).
+    pub notifier: Notifier,
     /// `open` | `invite` | `closed` (TAOWATCH_REGISTRATION).
     pub registration: Arc<str>,
     /// Failed password sign-ins per username: (failures, first failure time).

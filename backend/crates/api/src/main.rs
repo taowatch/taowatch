@@ -28,6 +28,8 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tower_http=info".into()))
         .init();
+    // One TLS crypto provider for the whole process (sqlx and reqwest both use rustls + ring).
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let cfg = Config::from_env()?;
     let pool = db::connect(&cfg.database_url).await?;
 
@@ -48,6 +50,7 @@ async fn main() -> Result<()> {
         pool,
         webauthn: Arc::new(webauthn),
         notices,
+        notifier: taowatch_core::alerts::Notifier::new()?,
         registration: cfg.registration.clone().into(),
         login_failures: Default::default(),
     };
@@ -105,6 +108,10 @@ fn router() -> Router<AppState> {
         .route("/api/events", get(data::events))
         .route("/api/alerts", get(alerts::list).post(alerts::create))
         .route("/api/alerts/{id}", patch(alerts::patch).delete(alerts::delete))
+        .route("/api/alerts/{id}/test", post(alerts::test_rule))
+        .route("/api/notify", get(alerts::notify_settings))
+        .route("/api/notify/t69", axum::routing::put(alerts::save_t69).delete(alerts::delete_t69))
+        .route("/api/notify/t69/test", post(alerts::test_t69))
         // realtime
         .route("/ws", get(ws::ws_handler))
 }

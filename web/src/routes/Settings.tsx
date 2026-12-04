@@ -7,6 +7,7 @@ import { ago, block, short, utc } from '../lib/format';
 import { authConfig, deviceName, explain, logout, setPassword } from '../lib/passkey';
 import type { Invite, PasskeyInfo, UserInfo, WalletRow } from '../lib/types';
 import { useMe } from '../components/RequireAuth';
+import { TelegramSettings } from '../components/TelegramSettings';
 import { ErrorBox, KeyBar, Loading, Page, Panel } from '../components/ui';
 
 async function send(method: string, path: string, body?: unknown) {
@@ -160,8 +161,8 @@ export function Settings() {
           )}
         </Panel>
 
-        <Panel id="notify" title="Notification channels">
-          <p className="dim m0">Web Push and Telegram delivery are not built yet. Alert rules can already be created and previewed on the Alerts page.</p>
+        <Panel id="notify" title="Telegram alerts" right={<Link to="/alerts" className="btn btn-link">alert rules ›</Link>}>
+          <TelegramSettings />
         </Panel>
 
         <Panel id="source" title="Data source">

@@ -1,13 +1,14 @@
 //! TaoWatch indexer.
 //!
 //! ```text
-//! indexer run                                   live loop + backfill workers (needs DATABASE_URL)
+//! indexer run                                   live loop + backfill workers + alerts (needs DATABASE_URL)
 //! indexer track <ss58> [rec|short|none]         start tracking a wallet and queue its history
 //! indexer snapshot <ss58> [--archive] [--at N]  read one wallet and print it (no database)
 //! indexer events <block> <ss58> [--archive]     print the wallet's events in one block (no database)
 //! indexer name [<hotkey>...]                    print validator names: the given hotkeys, or the top (root) validators (no database)
 //! ```
 
+mod alerts;
 mod backfill;
 mod live;
 mod names;
@@ -50,6 +51,7 @@ async fn main() -> Result<()> {
                 live::run(pool.clone(), cfg.subtensor_ws.clone()),
                 backfill::run(pool.clone(), cfg.subtensor_archive_ws.clone(), cfg.backfill_workers),
                 names::run(pool.clone(), cfg.subtensor_ws.clone()),
+                alerts::run(pool.clone()),
                 price::run(pool),
             )?;
             Ok(())

@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { getJson, postJson } from '../lib/api';
-import { num, short } from '../lib/format';
-import type { ClaimableResponse, DayPoint, Rule, WalletRow } from '../lib/types';
+import { ago, num, short } from '../lib/format';
+import type { ClaimableResponse, DayPoint, NotifySettings, Rule, WalletRow } from '../lib/types';
+import { TelegramSettings } from '../components/TelegramSettings';
 import { ErrorBox, KeyBar, Loading, Page, Panel } from '../components/ui';
 
 const METRICS: [Rule['metric'], string, Rule['unit'][]][] = [
@@ -62,6 +63,15 @@ export function Alerts() {
   });
   const toggle = useMutation({ mutationFn: (r: Rule) => send('PATCH', `/api/alerts/${r.id}`, { enabled: !r.enabled }), onSuccess: refresh });
   const del = useMutation({ mutationFn: (r: Rule) => send('DELETE', `/api/alerts/${r.id}`), onSuccess: refresh });
+  const notify = useQuery({ queryKey: ['notify'], queryFn: () => getJson<NotifySettings>('/api/notify') });
+  const [tested, setTested] = useState<{ id: string; ok: boolean; text: string } | null>(null);
+  const test = useMutation({
+    mutationFn: (r: Rule) => postJson<void>(`/api/alerts/${r.id}/test`),
+    onMutate: () => setTested(null),
+    onSuccess: (_, r) => setTested({ id: r.id, ok: true, text: 'test sent to Telegram' }),
+    onError: (e, r) => setTested({ id: r.id, ok: false, text: e.message }),
+  });
+  const connected = notify.data?.t69.configured ?? false;
 
   const days = hist.data?.days ?? [];
   const label = (a: string | null) => (a ? (wallets.data?.find((w) => w.address === a)?.label ?? short(a)) : 'all wallets');
@@ -84,8 +94,12 @@ export function Alerts() {
         actions={<button type="button" className="btn-primary" onClick={() => setForm({ metric: 'claimable_real_delta', op: 'below', threshold: '-10', unit: 'pct', wallet: 'all' })}>+ new rule</button>}
       >
         <p role="note" className="notice notice-info m0">
-          Rules are saved and evaluated against your real history below. Sending notifications (Web Push, Telegram) is not built yet, so nothing is delivered.
+          Rules are checked every 5 minutes. A rule sends one Telegram message when its condition becomes true, and again only after it has cleared.
         </p>
+
+        <Panel id="telegram" title="Telegram (t69)">
+          <TelegramSettings />
+        </Panel>
 
         {form && (
           <Panel title="New rule">
@@ -139,8 +153,17 @@ export function Alerts() {
                   <span className="grow">
                     <span className={r.enabled ? 'strong' : 'dim'}>{metricText(r.metric)} {r.op} {r.threshold}{unitText(r.unit)}</span>
                     <br />
-                    <span className="dim small">{label(r.wallet_address)} · {r.channels.join(', ')}{supported(r.metric) ? ` · ${fires(r, days).length} fires in history` : ''}</span>
+                    <span className="dim small">
+                      {label(r.wallet_address)} · {r.channels.join(', ')}
+                      {r.enabled && r.active ? ' · condition met now' : ''}
+                      {r.last_fired ? ` · last sent ${ago(r.last_fired)}` : ''}
+                      {supported(r.metric) ? ` · ${fires(r, days).length} fires in history` : ''}
+                    </span>
+                    {tested?.id === r.id && <><br /><span role={tested.ok ? 'status' : 'alert'} className={`small ${tested.ok ? 'up' : 'down'}`}>{tested.text}</span></>}
                   </span>
+                  <button type="button" className="btn" disabled={!connected || (test.isPending && test.variables?.id === r.id)} title={connected ? 'Send this rule to Telegram now, with its current value' : 'Save a t69 API key first'} onClick={() => test.mutate(r)}>
+                    {test.isPending && test.variables?.id === r.id ? 'sending…' : 'test'}
+                  </button>
                   <button type="button" className="btn btn-danger" onClick={() => del.mutate(r)}>delete</button>
                 </li>
               ))}
