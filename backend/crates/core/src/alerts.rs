@@ -316,6 +316,9 @@ pub fn message(r: &Rule, scope: &str, v: Option<Decimal>, test: bool) -> String 
 /// Something a rule alerts on right now: (key, value, "wallet · validator").
 pub type Trigger = (String, Decimal, String);
 
+/// claimable, address, hotkey, wallet label, validator label
+type PositionRow = (Decimal, String, String, Option<String>, Option<String>);
+
 /// What the rule holds for now; `None` when there is not enough data to tell.
 pub async fn triggers(pool: &PgPool, r: &Rule) -> Result<Option<Vec<Trigger>>> {
     if r.hotkey.as_deref() == Some(ANY_VALIDATOR) && r.metric == "claimable_level" {
@@ -323,7 +326,7 @@ pub async fn triggers(pool: &PgPool, r: &Rule) -> Result<Option<Vec<Trigger>>> {
         if addrs.is_empty() {
             return Ok(None);
         }
-        let rows: Vec<(Decimal, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        let rows: Vec<PositionRow> = sqlx::query_as(
             "SELECT sum(p.accrued), p.address, p.hotkey, min(u.label), min(v.label) FROM positions_latest p
              LEFT JOIN user_wallets u ON u.address = p.address AND u.user_id = $2
              LEFT JOIN validators v ON v.hotkey = p.hotkey
@@ -341,7 +344,7 @@ pub async fn triggers(pool: &PgPool, r: &Rule) -> Result<Option<Vec<Trigger>>> {
                 (format!("{a}:{h}"), v, label)
             })
             .collect();
-        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out.sort_by_key(|t| std::cmp::Reverse(t.1));
         return Ok(Some(out));
     }
     let Some(v) = value(pool, r).await? else { return Ok(None) };
