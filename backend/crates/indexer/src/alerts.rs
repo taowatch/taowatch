@@ -1,5 +1,5 @@
-//! Alert loop: every few minutes, evaluate the enabled rules and send the ones that just
-//! became true to Telegram through t69.
+//! Alert loop: every few minutes, evaluate the enabled rules and send the ones whose condition
+//! holds to Telegram through t69, once: a rule that fired is switched off.
 
 use std::time::Duration;
 
@@ -36,33 +36,32 @@ async fn tick(pool: &PgPool, notifier: &Notifier) -> Result<()> {
     Ok(())
 }
 
+/// A rule is one-shot: once its message is delivered it is switched off. Turning it back on
+/// arms it again. If nothing could be delivered (no t69 key yet, t69 down), it retries on the
+/// next check.
 async fn check(pool: &PgPool, notifier: &Notifier, r: &Rule) -> Result<()> {
     let Some(v) = alerts::value(pool, r).await? else { return Ok(()) };
     let now = alerts::holds(r, v);
-    if now == r.active {
-        return Ok(());
+    if now != r.active {
+        sqlx::query("UPDATE alert_rules SET active = $2 WHERE id = $1").bind(r.id).bind(now).execute(pool).await?;
     }
-    sqlx::query("UPDATE alert_rules SET active = $2 WHERE id = $1").bind(r.id).bind(now).execute(pool).await?;
     if !now {
         return Ok(());
     }
-    // Became true: fire, unless it already fired within the cooldown (a flapping value).
-    let recent: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM alert_fires f JOIN alert_rules r ON r.id = f.rule_id WHERE f.rule_id = $1 AND f.fired_at > now() - r.cooldown)")
-            .bind(r.id)
-            .fetch_one(pool)
-            .await?;
-    if recent {
+    let delivered = deliver(pool, notifier, r, v).await;
+    if delivered.is_empty() {
         return Ok(());
     }
-    let delivered = deliver(pool, notifier, r, v).await;
+    let mut tx = pool.begin().await?;
     sqlx::query("INSERT INTO alert_fires (rule_id, fired_at, value, delivered_to) VALUES ($1, now(), $2, $3) ON CONFLICT DO NOTHING")
         .bind(r.id)
         .bind(v)
         .bind(&delivered)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    info!(rule = %r.id, value = %v, delivered = ?delivered, "alert fired");
+    sqlx::query("UPDATE alert_rules SET enabled = false WHERE id = $1").bind(r.id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    info!(rule = %r.id, value = %v, delivered = ?delivered, "alert fired, rule switched off");
     Ok(())
 }
 

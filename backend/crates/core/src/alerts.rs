@@ -1,9 +1,8 @@
 //! Alert rules: evaluating a rule against current data and delivering it to Telegram
 //! through t69 (<https://t69.me>, one API key per user).
 //!
-//! A rule fires once when its condition becomes true and again only after it has cleared
-//! (`alert_rules.active` remembers which side it is on), so a level that stays above a
-//! threshold does not send a message on every check.
+//! A rule is one-shot: the indexer sends it once when its condition holds and then switches
+//! it off (`indexer/src/alerts.rs`). `alert_rules.active` only reports whether it holds now.
 
 use std::time::Duration;
 
