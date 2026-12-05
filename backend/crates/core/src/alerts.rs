@@ -121,6 +121,10 @@ async fn addresses(pool: &PgPool, r: &Rule) -> Result<Vec<String>> {
     .await?)
 }
 
+/// `hotkey` value meaning "each validator on its own": the rule holds when it holds for any
+/// single (wallet, validator) position. Only for `claimable_level`.
+pub const ANY_VALIDATOR: &str = "*";
+
 /// Metrics that can be limited to one validator.
 pub const HOTKEY_METRICS: [&str; 4] = ["claimable_level", "claimable_real_delta", "days_since_claim", "stake_removed"];
 
@@ -140,6 +144,23 @@ pub async fn scope_label(pool: &PgPool, r: &Rule) -> Result<String> {
             .unwrap_or_else(|| short(a)),
     };
     let Some(h) = &r.hotkey else { return Ok(wallet) };
+    if h == ANY_VALIDATOR {
+        // Name the position that decides the value.
+        let addrs = addresses(pool, r).await?;
+        return Ok(match extreme_position(pool, r, &addrs).await? {
+            Some((_, a, hk)) => {
+                let w: Option<String> = sqlx::query_scalar("SELECT label FROM user_wallets WHERE user_id = $1 AND address = $2")
+                    .bind(r.user_id)
+                    .bind(&a)
+                    .fetch_optional(pool)
+                    .await?;
+                let v: Option<String> =
+                    sqlx::query_scalar("SELECT label FROM validators WHERE hotkey = $1").bind(&hk).fetch_optional(pool).await?.flatten();
+                format!("{} · validator {}", w.unwrap_or_else(|| short(&a)), v.unwrap_or_else(|| short(&hk)))
+            }
+            None => format!("{wallet} · any validator"),
+        });
+    }
     let label: Option<String> =
         sqlx::query_scalar("SELECT label FROM validators WHERE hotkey = $1").bind(h).fetch_optional(pool).await?.flatten();
     Ok(format!("{wallet} · validator {}", label.unwrap_or_else(|| short(h))))
@@ -166,6 +187,9 @@ pub async fn value(pool: &PgPool, r: &Rule) -> Result<Option<Decimal>> {
     }
     let tao = r.unit == "tao";
     let hk = r.hotkey.as_deref();
+    if hk == Some(ANY_VALIDATOR) {
+        return Ok(if r.metric == "claimable_level" { extreme_position(pool, r, &addrs).await?.map(|(v, _, _)| v) } else { None });
+    }
     if let Some(hk) = hk.filter(|_| r.metric.starts_with("claimable")) {
         return claimable_on_validator(pool, r, &addrs, hk, tao).await;
     }
@@ -222,6 +246,19 @@ pub async fn value(pool: &PgPool, r: &Rule) -> Result<Option<Decimal>> {
         }
         _ => None,
     })
+}
+
+/// The (wallet, validator) position with the highest claimable (lowest for a "below" rule):
+/// (claimable, address, hotkey).
+async fn extreme_position(pool: &PgPool, r: &Rule, addrs: &[String]) -> Result<Option<(Decimal, String, String)>> {
+    let order = if r.op == "below" { "ASC" } else { "DESC" };
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT sum(accrued) AS v, address, hotkey FROM positions_latest
+         WHERE address = ANY($1) AND accrued IS NOT NULL GROUP BY address, hotkey ORDER BY v {order} LIMIT 1"
+    )))
+    .bind(addrs)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Claimable (accrued) on one validator, summed over the rule's wallets: the level now, or its

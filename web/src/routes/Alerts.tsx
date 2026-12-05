@@ -7,15 +7,17 @@ import { TelegramSettings } from '../components/TelegramSettings';
 import { ErrorBox, KeyBar, Loading, Page, Panel } from '../components/ui';
 
 const METRICS: [Rule['metric'], string, Rule['unit'][]][] = [
-  ['claimable_real_delta', 'claimable real Δ (vs previous daily point)', ['pct', 'tao']],
+  ['claimable_real_delta', 'claimable real Δ (vs previous daily point)', ['tao']],
   ['claimable_level', 'claimable level', ['tao']],
   ['days_since_claim', 'days since last claim', ['days']],
-  ['total_change_24h', 'total balance change (24 h)', ['pct', 'tao']],
+  ['total_change_24h', 'total balance change (24 h)', ['tao']],
   ['stake_removed', 'stake removed', ['tao']],
   ['source_offline', 'data source offline or lagging', ['blocks']],
 ];
 /** Metrics that can be limited to one validator. */
 const HOTKEY_METRICS: Rule['metric'][] = ['claimable_level', 'claimable_real_delta', 'days_since_claim', 'stake_removed'];
+/** Each validator on its own: fires when any single position crosses the threshold. */
+const ANY = '*';
 const metricText = (m: Rule['metric']) => METRICS.find((x) => x[0] === m)?.[1] ?? m;
 const unitText = (u: Rule['unit']) => ({ pct: '%', tao: 'τ', days: 'days', blocks: 'blocks' })[u];
 
@@ -78,7 +80,7 @@ export function Alerts() {
   const days = hist.data?.days ?? [];
   const label = (a: string | null) => (a ? (wallets.data?.find((w) => w.address === a)?.label ?? short(a)) : 'all wallets');
   const validators = hist.data?.validators ?? [];
-  const vLabel = (h: string, l?: string | null) => l ?? validators.find((v) => v.hotkey === h)?.label ?? short(h);
+  const vLabel = (h: string, l?: string | null) => h === ANY ? 'any validator' : l ?? validators.find((v) => v.hotkey === h)?.label ?? short(h);
   // The preview replays portfolio-wide daily points, so it does not apply to a single validator.
   const supported = (m: Rule['metric'], hotkey?: string | null) => (m === 'claimable_real_delta' || m === 'claimable_level') && !hotkey;
   const history = (rules.data ?? [])
@@ -96,7 +98,7 @@ export function Alerts() {
     <>
       <Page
         title="Alerts"
-        actions={<button type="button" className="btn-primary" onClick={() => setForm({ metric: 'claimable_real_delta', op: 'below', threshold: '-10', unit: 'pct', wallet: 'all', hotkey: 'all' })}>+ new rule</button>}
+        actions={<button type="button" className="btn-primary" onClick={() => setForm({ metric: 'claimable_level', op: 'above', threshold: '1', unit: 'tao', wallet: 'all', hotkey: ANY })}>+ new rule</button>}
       >
         <p role="note" className="notice notice-info m0">
           Rules are checked every 5 minutes. A rule sends one Telegram message when its condition becomes true, and again only after it has cleared.
@@ -111,7 +113,7 @@ export function Alerts() {
             <form onSubmit={submit} className="stack">
               <div className="row wrap-end">
                 <label className="field"><span>When</span>
-                  <select value={form.metric} onChange={(e) => { const m = e.target.value as Rule['metric']; setForm({ ...form, metric: m, unit: METRICS.find((x) => x[0] === m)![2][0]! }); }}>
+                  <select value={form.metric} onChange={(e) => { const m = e.target.value as Rule['metric']; setForm({ ...form, metric: m, unit: METRICS.find((x) => x[0] === m)![2][0]!, hotkey: form.hotkey === ANY && m !== 'claimable_level' ? 'all' : form.hotkey }); }}>
                     {METRICS.map(([m, t]) => <option key={m} value={m}>{t}</option>)}
                   </select>
                 </label>
@@ -135,7 +137,8 @@ export function Alerts() {
                 {HOTKEY_METRICS.includes(form.metric) && (
                   <label className="field"><span>validator</span>
                     <select value={form.hotkey} onChange={(e) => setForm({ ...form, hotkey: e.target.value })}>
-                      <option value="all">all validators</option>
+                      {form.metric === 'claimable_level' && <option value={ANY}>any validator (each one separately)</option>}
+                      <option value="all">all validators (sum)</option>
                       {validators.map((v) => <option key={v.hotkey} value={v.hotkey}>{vLabel(v.hotkey, v.label)}</option>)}
                     </select>
                   </label>
@@ -156,7 +159,7 @@ export function Alerts() {
         )}
 
         <Panel title="Rules">
-          {rules.isPending ? <Loading /> : rules.isError ? <ErrorBox error={rules.error} /> : rules.data.length === 0 ? <p className="dim m0">No rules yet. Try “claimable real Δ below −10 %”.</p> : (
+          {rules.isPending ? <Loading /> : rules.isError ? <ErrorBox error={rules.error} /> : rules.data.length === 0 ? <p className="dim m0">No rules yet. Try “claimable level above 1 τ · any validator”.</p> : (
             <ul className="rules">
               {rules.data.map((r) => (
                 <li key={r.id}>
@@ -167,7 +170,7 @@ export function Alerts() {
                     <span className={r.enabled ? 'strong' : 'dim'}>{metricText(r.metric)} {r.op} {r.threshold}{unitText(r.unit)}</span>
                     <br />
                     <span className="dim small">
-                      {label(r.wallet_address)}{r.hotkey ? ` · validator ${vLabel(r.hotkey, r.hotkey_label)}` : ''} · {r.channels.join(', ')}
+                      {label(r.wallet_address)}{r.hotkey === ANY ? ' · any validator' : r.hotkey ? ` · validator ${vLabel(r.hotkey, r.hotkey_label)}` : ''} · {r.channels.join(', ')}
                       {r.enabled && r.active ? ' · condition met now' : ''}
                       {r.last_fired ? ` · last sent ${ago(r.last_fired)}` : ''}
                       {supported(r.metric, r.hotkey) ? ` · ${fires(r, days).length} fires in history` : ''}

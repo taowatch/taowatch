@@ -18,7 +18,8 @@ use crate::state::AppState;
 pub const METRICS: [&str; 6] =
     ["claimable_real_delta", "claimable_level", "days_since_claim", "total_change_24h", "stake_removed", "source_offline"];
 const OPS: [&str; 2] = ["below", "above"];
-const UNITS: [&str; 4] = ["pct", "tao", "days", "blocks"];
+// Amounts are in TAO only (older rules may still use pct).
+const UNITS: [&str; 3] = ["tao", "days", "blocks"];
 const CHANNELS: [&str; 1] = ["telegram"];
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -95,7 +96,11 @@ pub async fn create(State(s): State<AppState>, user: AuthUser, Json(r): Json<New
         }
     }
     let hotkey = r.hotkey.as_deref().map(str::trim).filter(|h| !h.is_empty());
-    if let Some(h) = hotkey {
+    if hotkey == Some(alerts::ANY_VALIDATOR) {
+        if r.metric != "claimable_level" {
+            return Err(ApiError::bad_request("\"any validator\" works with claimable level only"));
+        }
+    } else if let Some(h) = hotkey {
         if !alerts::HOTKEY_METRICS.contains(&r.metric.as_str()) {
             return Err(ApiError::bad_request("this metric cannot be limited to one validator"));
         }
