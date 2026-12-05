@@ -148,7 +148,7 @@ pub async fn patch(State(s): State<AppState>, user: AuthUser, Path(id): Path<Uui
     sqlx::query_as::<_, Rule>(sqlx::AssertSqlSafe(format!(
         "UPDATE alert_rules SET enabled = coalesce($3, enabled), op = coalesce($4, op), threshold = coalesce($5, threshold),
                 active = CASE WHEN $4::text IS NULL AND $5::numeric IS NULL THEN active ELSE false END,
-                sent = CASE WHEN $4::text IS NULL AND $5::numeric IS NULL THEN sent ELSE '{}' END
+                sent = CASE WHEN $4::text IS NULL AND $5::numeric IS NULL THEN sent ELSE '{{}}' END
          WHERE id = $1 AND user_id = $2 RETURNING {COLS}"
     )))
     .bind(id)
