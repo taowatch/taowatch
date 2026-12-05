@@ -107,6 +107,8 @@ export type Rule = {
   active: boolean;
   created_at: string;
   last_fired: string | null;
+  /** Alerted items not cleared yet (no new message for them until they drop back). */
+  waiting: number;
 };
 
 export type NotifySettings = { t69: { configured: boolean; key_hint: string | null; updated_at: string | null } };

@@ -1,8 +1,10 @@
 //! Alert rules: evaluating a rule against current data and delivering it to Telegram
 //! through t69 (<https://t69.me>, one API key per user).
 //!
-//! A rule is one-shot: the indexer sends it once when its condition holds and then switches
-//! it off (`indexer/src/alerts.rs`). `alert_rules.active` only reports whether it holds now.
+//! A rule sends one message when its condition becomes true and is then marked as sent
+//! (`alert_rules.sent`); it alerts again only after the condition has cleared (for claimable:
+//! after a claim) and become true again. An "any validator" rule tracks each (wallet,
+//! validator) position on its own. The loop lives in `indexer/src/alerts.rs`.
 
 use std::time::Duration;
 
@@ -61,9 +63,12 @@ pub struct Rule {
     pub unit: String,
     pub channels: Vec<String>,
     pub active: bool,
+    /// Keys of what was alerted and has not cleared since: "" for a plain rule,
+    /// "<address>:<hotkey>" per position for an "any validator" rule.
+    pub sent: Vec<String>,
 }
 
-pub const RULE_COLUMNS: &str = "id, user_id, wallet_address, hotkey, metric, op, threshold, unit, channels, active";
+pub const RULE_COLUMNS: &str = "id, user_id, wallet_address, hotkey, metric, op, threshold, unit, channels, active, sent";
 
 pub fn metric_text(metric: &str) -> &str {
     match metric {
@@ -308,6 +313,47 @@ pub fn message(r: &Rule, scope: &str, v: Option<Decimal>, test: bool) -> String 
     }
 }
 
+/// Something a rule alerts on right now: (key, value, "wallet · validator").
+pub type Trigger = (String, Decimal, String);
+
+/// What the rule holds for now; `None` when there is not enough data to tell.
+pub async fn triggers(pool: &PgPool, r: &Rule) -> Result<Option<Vec<Trigger>>> {
+    if r.hotkey.as_deref() == Some(ANY_VALIDATOR) && r.metric == "claimable_level" {
+        let addrs = addresses(pool, r).await?;
+        if addrs.is_empty() {
+            return Ok(None);
+        }
+        let rows: Vec<(Decimal, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT sum(p.accrued), p.address, p.hotkey, min(u.label), min(v.label) FROM positions_latest p
+             LEFT JOIN user_wallets u ON u.address = p.address AND u.user_id = $2
+             LEFT JOIN validators v ON v.hotkey = p.hotkey
+             WHERE p.address = ANY($1) AND p.accrued IS NOT NULL GROUP BY p.address, p.hotkey",
+        )
+        .bind(&addrs)
+        .bind(r.user_id)
+        .fetch_all(pool)
+        .await?;
+        let mut out: Vec<Trigger> = rows
+            .into_iter()
+            .filter(|(v, ..)| holds(r, *v))
+            .map(|(v, a, h, wl, vl)| {
+                let label = format!("{} · validator {}", wl.unwrap_or_else(|| short(&a)), vl.unwrap_or_else(|| short(&h)));
+                (format!("{a}:{h}"), v, label)
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1));
+        return Ok(Some(out));
+    }
+    let Some(v) = value(pool, r).await? else { return Ok(None) };
+    Ok(Some(if holds(r, v) { vec![(String::new(), v, scope_label(pool, r).await?)] } else { vec![] }))
+}
+
+/// The Telegram text for triggers that just became true.
+pub fn fired_message(r: &Rule, items: &[Trigger]) -> String {
+    let lines: Vec<String> = items.iter().map(|(_, v, label)| format!("{label} · now {}", format_value(r, *v))).collect();
+    format!("🔔 TaoWatch alert\n{}\n{}", describe(r), lines.join("\n"))
+}
+
 pub async fn t69_key(pool: &PgPool, user_id: Uuid) -> Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT api_key FROM notify_t69 WHERE user_id = $1").bind(user_id).fetch_optional(pool).await?)
 }
@@ -328,6 +374,7 @@ mod tests {
             unit: unit.into(),
             channels: vec!["telegram".into()],
             active: false,
+            sent: vec![],
         }
     }
 

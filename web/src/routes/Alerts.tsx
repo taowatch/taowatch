@@ -101,7 +101,7 @@ export function Alerts() {
         actions={<button type="button" className="btn-primary" onClick={() => setForm({ metric: 'claimable_level', op: 'above', threshold: '1', unit: 'tao', wallet: 'all', hotkey: ANY })}>+ new rule</button>}
       >
         <p role="note" className="notice notice-info m0">
-          Rules are checked every 5 minutes. A rule sends one Telegram message when its condition is met, then switches itself off. Turn it back on to be alerted again.
+          Rules are checked every 5 minutes. A rule sends one Telegram message when its condition is met and is marked as sent. It alerts again only after the value drops back (for claimable: after you claim) and crosses the threshold again. With “any validator”, each validator is tracked on its own.
         </p>
 
         <Panel id="telegram" title="Telegram (t69)">
@@ -172,7 +172,8 @@ export function Alerts() {
                     <span className="dim small">
                       {label(r.wallet_address)}{r.hotkey === ANY ? ' · any validator' : r.hotkey ? ` · validator ${vLabel(r.hotkey, r.hotkey_label)}` : ''} · {r.channels.join(', ')}
                       {r.enabled && r.active ? ' · condition met now' : ''}
-                      {r.last_fired ? ` · sent ${ago(r.last_fired)}${r.enabled ? '' : ' (switched off — turn on to alert again)'}` : ''}
+                      {r.last_fired ? ` · sent ${ago(r.last_fired)}` : ''}
+                      {r.waiting > 0 ? (r.hotkey === ANY ? ` · ${r.waiting} waiting for claim` : ' · waiting for claim') : ''}
                       {supported(r.metric, r.hotkey) ? ` · ${fires(r, days).length} fires in history` : ''}
                     </span>
                     {tested?.id === r.id && <><br /><span role={tested.ok ? 'status' : 'alert'} className={`small ${tested.ok ? 'up' : 'down'}`}>{tested.text}</span></>}

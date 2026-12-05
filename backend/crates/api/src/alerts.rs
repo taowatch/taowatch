@@ -40,10 +40,13 @@ pub struct Rule {
     created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     last_fired: Option<OffsetDateTime>,
+    /// Alerted items still above the threshold (not claimed yet): no new message for them.
+    waiting: i32,
 }
 
 const COLS: &str = "id, wallet_address, hotkey, (SELECT label FROM validators v WHERE v.hotkey = alert_rules.hotkey) AS hotkey_label, metric, op, threshold, unit, channels, enabled, active, created_at,
-    (SELECT max(fired_at) FROM alert_fires f WHERE f.rule_id = alert_rules.id) AS last_fired";
+    (SELECT max(fired_at) FROM alert_fires f WHERE f.rule_id = alert_rules.id) AS last_fired,
+    cardinality(sent) AS waiting";
 
 #[derive(Deserialize)]
 pub struct NewRule {
@@ -144,7 +147,8 @@ pub async fn patch(State(s): State<AppState>, user: AuthUser, Path(id): Path<Uui
     // A changed condition is re-evaluated from scratch: it fires again if it holds.
     sqlx::query_as::<_, Rule>(sqlx::AssertSqlSafe(format!(
         "UPDATE alert_rules SET enabled = coalesce($3, enabled), op = coalesce($4, op), threshold = coalesce($5, threshold),
-                active = CASE WHEN $4::text IS NULL AND $5::numeric IS NULL THEN active ELSE false END
+                active = CASE WHEN $4::text IS NULL AND $5::numeric IS NULL THEN active ELSE false END,
+                sent = CASE WHEN $4::text IS NULL AND $5::numeric IS NULL THEN sent ELSE '{}' END
          WHERE id = $1 AND user_id = $2 RETURNING {COLS}"
     )))
     .bind(id)
