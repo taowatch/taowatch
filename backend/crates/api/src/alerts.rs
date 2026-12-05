@@ -25,6 +25,8 @@ const CHANNELS: [&str; 1] = ["telegram"];
 pub struct Rule {
     id: Uuid,
     wallet_address: Option<String>,
+    hotkey: Option<String>,
+    hotkey_label: Option<String>,
     metric: String,
     op: String,
     threshold: Decimal,
@@ -39,12 +41,13 @@ pub struct Rule {
     last_fired: Option<OffsetDateTime>,
 }
 
-const COLS: &str = "id, wallet_address, metric, op, threshold, unit, channels, enabled, active, created_at,
+const COLS: &str = "id, wallet_address, hotkey, (SELECT label FROM validators v WHERE v.hotkey = alert_rules.hotkey) AS hotkey_label, metric, op, threshold, unit, channels, enabled, active, created_at,
     (SELECT max(fired_at) FROM alert_fires f WHERE f.rule_id = alert_rules.id) AS last_fired";
 
 #[derive(Deserialize)]
 pub struct NewRule {
     wallet_address: Option<String>,
+    hotkey: Option<String>,
     metric: String,
     op: String,
     threshold: Decimal,
@@ -91,9 +94,29 @@ pub async fn create(State(s): State<AppState>, user: AuthUser, Json(r): Json<New
             return Err(ApiError::not_found("wallet not found"));
         }
     }
+    let hotkey = r.hotkey.as_deref().map(str::trim).filter(|h| !h.is_empty());
+    if let Some(h) = hotkey {
+        if !alerts::HOTKEY_METRICS.contains(&r.metric.as_str()) {
+            return Err(ApiError::bad_request("this metric cannot be limited to one validator"));
+        }
+        // A validator the user's wallets have (or had) stake with.
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM positions_latest p JOIN user_wallets u ON u.address = p.address
+                            WHERE u.user_id = $1 AND u.deleted_at IS NULL AND p.hotkey = $2)
+                 OR EXISTS (SELECT 1 FROM claims c JOIN user_wallets u ON u.address = c.address
+                            WHERE u.user_id = $1 AND u.deleted_at IS NULL AND c.hotkey = $2)",
+        )
+        .bind(user.id)
+        .bind(h)
+        .fetch_one(&s.pool)
+        .await?;
+        if !known {
+            return Err(ApiError::not_found("validator not found in your wallets"));
+        }
+    }
     let rule = sqlx::query_as::<_, Rule>(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO alert_rules (id, user_id, wallet_address, metric, op, threshold, unit, channels)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {COLS}"
+        "INSERT INTO alert_rules (id, user_id, wallet_address, hotkey, metric, op, threshold, unit, channels)
+         VALUES ($1, $2, $3, $9, $4, $5, $6, $7, $8) RETURNING {COLS}"
     )))
     .bind(Uuid::new_v4())
     .bind(user.id)
@@ -103,6 +126,7 @@ pub async fn create(State(s): State<AppState>, user: AuthUser, Json(r): Json<New
     .bind(r.threshold)
     .bind(&r.unit)
     .bind(&channels)
+    .bind(hotkey)
     .fetch_one(&s.pool)
     .await?;
     Ok((StatusCode::CREATED, Json(rule)))

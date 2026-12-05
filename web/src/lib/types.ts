@@ -94,6 +94,9 @@ export type EventRow = {
 export type Rule = {
   id: string;
   wallet_address: string | null;
+  /** Only this validator's positions. */
+  hotkey: string | null;
+  hotkey_label: string | null;
   metric: 'claimable_real_delta' | 'claimable_level' | 'days_since_claim' | 'total_change_24h' | 'stake_removed' | 'source_offline';
   op: 'below' | 'above';
   threshold: Dec;

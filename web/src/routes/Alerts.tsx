@@ -14,6 +14,8 @@ const METRICS: [Rule['metric'], string, Rule['unit'][]][] = [
   ['stake_removed', 'stake removed', ['tao']],
   ['source_offline', 'data source offline or lagging', ['blocks']],
 ];
+/** Metrics that can be limited to one validator. */
+const HOTKEY_METRICS: Rule['metric'][] = ['claimable_level', 'claimable_real_delta', 'days_since_claim', 'stake_removed'];
 const metricText = (m: Rule['metric']) => METRICS.find((x) => x[0] === m)?.[1] ?? m;
 const unitText = (u: Rule['unit']) => ({ pct: '%', tao: 'τ', days: 'days', blocks: 'blocks' })[u];
 
@@ -51,11 +53,11 @@ export function Alerts() {
   const rules = useQuery({ queryKey: ['alerts'], queryFn: () => getJson<Rule[]>('/api/alerts') });
   const wallets = useQuery({ queryKey: ['wallets'], queryFn: () => getJson<WalletRow[]>('/api/wallets') });
   const hist = useQuery({ queryKey: ['claimable', 'all', 'all'], queryFn: () => getJson<ClaimableResponse>('/api/claimable?wallet=all&range=all') });
-  const [form, setForm] = useState<{ metric: Rule['metric']; op: Rule['op']; threshold: string; unit: Rule['unit']; wallet: string } | null>(null);
+  const [form, setForm] = useState<{ metric: Rule['metric']; op: Rule['op']; threshold: string; unit: Rule['unit']; wallet: string; hotkey: string } | null>(null);
 
   const refresh = () => void qc.invalidateQueries({ queryKey: ['alerts'] });
   const create = useMutation({
-    mutationFn: () => postJson<Rule>('/api/alerts', { metric: form!.metric, op: form!.op, threshold: form!.threshold, unit: form!.unit, wallet_address: form!.wallet === 'all' ? null : form!.wallet }),
+    mutationFn: () => postJson<Rule>('/api/alerts', { metric: form!.metric, op: form!.op, threshold: form!.threshold, unit: form!.unit, wallet_address: form!.wallet === 'all' ? null : form!.wallet, hotkey: form!.hotkey === 'all' || !HOTKEY_METRICS.includes(form!.metric) ? null : form!.hotkey }),
     onSuccess: () => {
       setForm(null);
       refresh();
@@ -75,9 +77,12 @@ export function Alerts() {
 
   const days = hist.data?.days ?? [];
   const label = (a: string | null) => (a ? (wallets.data?.find((w) => w.address === a)?.label ?? short(a)) : 'all wallets');
-  const supported = (m: Rule['metric']) => m === 'claimable_real_delta' || m === 'claimable_level';
+  const validators = hist.data?.validators ?? [];
+  const vLabel = (h: string, l?: string | null) => l ?? validators.find((v) => v.hotkey === h)?.label ?? short(h);
+  // The preview replays portfolio-wide daily points, so it does not apply to a single validator.
+  const supported = (m: Rule['metric'], hotkey?: string | null) => (m === 'claimable_real_delta' || m === 'claimable_level') && !hotkey;
   const history = (rules.data ?? [])
-    .filter((r) => r.enabled && supported(r.metric))
+    .filter((r) => r.enabled && supported(r.metric, r.hotkey))
     .flatMap((r) => fires(r, days).map((f) => ({ ...f, rule: `${metricText(r.metric)} ${r.op} ${r.threshold}${unitText(r.unit)}` })))
     .sort((a, b) => (a.day < b.day ? 1 : -1))
     .slice(0, 40);
@@ -91,7 +96,7 @@ export function Alerts() {
     <>
       <Page
         title="Alerts"
-        actions={<button type="button" className="btn-primary" onClick={() => setForm({ metric: 'claimable_real_delta', op: 'below', threshold: '-10', unit: 'pct', wallet: 'all' })}>+ new rule</button>}
+        actions={<button type="button" className="btn-primary" onClick={() => setForm({ metric: 'claimable_real_delta', op: 'below', threshold: '-10', unit: 'pct', wallet: 'all', hotkey: 'all' })}>+ new rule</button>}
       >
         <p role="note" className="notice notice-info m0">
           Rules are checked every 5 minutes. A rule sends one Telegram message when its condition becomes true, and again only after it has cleared.
@@ -127,11 +132,19 @@ export function Alerts() {
                     {(wallets.data ?? []).map((w) => <option key={w.address} value={w.address}>{w.label}</option>)}
                   </select>
                 </label>
+                {HOTKEY_METRICS.includes(form.metric) && (
+                  <label className="field"><span>validator</span>
+                    <select value={form.hotkey} onChange={(e) => setForm({ ...form, hotkey: e.target.value })}>
+                      <option value="all">all validators</option>
+                      {validators.map((v) => <option key={v.hotkey} value={v.hotkey}>{vLabel(v.hotkey, v.label)}</option>)}
+                    </select>
+                  </label>
+                )}
               </div>
               <p className="dim m0">
-                {supported(form.metric) && !Number.isNaN(Number(form.threshold))
+                {supported(form.metric, HOTKEY_METRICS.includes(form.metric) && form.hotkey !== 'all' ? form.hotkey : null) && !Number.isNaN(Number(form.threshold))
                   ? <>Preview: would have fired <span className="strong">{fires({ ...form, threshold: form.threshold }, days).length}</span> times since {days[0]?.day ?? '—'}.</>
-                  : 'Preview is available for claimable rules.'}
+                  : 'Preview is available for claimable rules over all validators.'}
               </p>
               {create.isError && <ErrorBox error={create.error} />}
               <div className="row">
@@ -154,10 +167,10 @@ export function Alerts() {
                     <span className={r.enabled ? 'strong' : 'dim'}>{metricText(r.metric)} {r.op} {r.threshold}{unitText(r.unit)}</span>
                     <br />
                     <span className="dim small">
-                      {label(r.wallet_address)} · {r.channels.join(', ')}
+                      {label(r.wallet_address)}{r.hotkey ? ` · validator ${vLabel(r.hotkey, r.hotkey_label)}` : ''} · {r.channels.join(', ')}
                       {r.enabled && r.active ? ' · condition met now' : ''}
                       {r.last_fired ? ` · last sent ${ago(r.last_fired)}` : ''}
-                      {supported(r.metric) ? ` · ${fires(r, days).length} fires in history` : ''}
+                      {supported(r.metric, r.hotkey) ? ` · ${fires(r, days).length} fires in history` : ''}
                     </span>
                     {tested?.id === r.id && <><br /><span role={tested.ok ? 'status' : 'alert'} className={`small ${tested.ok ? 'up' : 'down'}`}>{tested.text}</span></>}
                   </span>

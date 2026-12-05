@@ -54,6 +54,8 @@ pub struct Rule {
     pub id: Uuid,
     pub user_id: Uuid,
     pub wallet_address: Option<String>,
+    /// Only this validator's positions (claimable and claim metrics).
+    pub hotkey: Option<String>,
     pub metric: String,
     pub op: String,
     pub threshold: Decimal,
@@ -62,7 +64,7 @@ pub struct Rule {
     pub active: bool,
 }
 
-pub const RULE_COLUMNS: &str = "id, user_id, wallet_address, metric, op, threshold, unit, channels, active";
+pub const RULE_COLUMNS: &str = "id, user_id, wallet_address, hotkey, metric, op, threshold, unit, channels, active";
 
 pub fn metric_text(metric: &str) -> &str {
     match metric {
@@ -119,15 +121,28 @@ async fn addresses(pool: &PgPool, r: &Rule) -> Result<Vec<String>> {
     .await?)
 }
 
-/// "Main" for a wallet rule, "all wallets" otherwise.
+/// Metrics that can be limited to one validator.
+pub const HOTKEY_METRICS: [&str; 4] = ["claimable_level", "claimable_real_delta", "days_since_claim", "stake_removed"];
+
+fn short(a: &str) -> String {
+    format!("{}…", &a[..8.min(a.len())])
+}
+
+/// "Main", "all wallets", "Main · Validator X".
 pub async fn scope_label(pool: &PgPool, r: &Rule) -> Result<String> {
-    let Some(a) = &r.wallet_address else { return Ok("all wallets".into()) };
-    let label: Option<String> = sqlx::query_scalar("SELECT label FROM user_wallets WHERE user_id = $1 AND address = $2")
-        .bind(r.user_id)
-        .bind(a)
-        .fetch_optional(pool)
-        .await?;
-    Ok(label.unwrap_or_else(|| format!("{}…", &a[..8.min(a.len())])))
+    let wallet = match &r.wallet_address {
+        None => "all wallets".to_owned(),
+        Some(a) => sqlx::query_scalar::<_, String>("SELECT label FROM user_wallets WHERE user_id = $1 AND address = $2")
+            .bind(r.user_id)
+            .bind(a)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or_else(|| short(a)),
+    };
+    let Some(h) = &r.hotkey else { return Ok(wallet) };
+    let label: Option<String> =
+        sqlx::query_scalar("SELECT label FROM validators WHERE hotkey = $1").bind(h).fetch_optional(pool).await?.flatten();
+    Ok(format!("{wallet} · validator {}", label.unwrap_or_else(|| short(h))))
 }
 
 fn pct(delta: Decimal, base: Decimal) -> Option<Decimal> {
@@ -150,19 +165,25 @@ pub async fn value(pool: &PgPool, r: &Rule) -> Result<Option<Decimal>> {
         return Ok(None);
     }
     let tao = r.unit == "tao";
+    let hk = r.hotkey.as_deref();
+    if let Some(hk) = hk.filter(|_| r.metric.starts_with("claimable")) {
+        return claimable_on_validator(pool, r, &addrs, hk, tao).await;
+    }
     Ok(match r.metric.as_str() {
         "claimable_level" => sqlx::query_scalar("SELECT sum(claimable) FROM wallet_latest WHERE address = ANY($1)").bind(&addrs).fetch_one(pool).await?,
         "days_since_claim" => {
-            sqlx::query_scalar("SELECT (extract(epoch FROM now() - max(ts)) / 86400)::numeric FROM claims WHERE address = ANY($1)")
+            sqlx::query_scalar("SELECT (extract(epoch FROM now() - max(ts)) / 86400)::numeric FROM claims WHERE address = ANY($1) AND ($2::text IS NULL OR hotkey = $2)")
                 .bind(&addrs)
+                .bind(hk)
                 .fetch_one(pool)
                 .await?
         }
         "stake_removed" => Some(
             sqlx::query_scalar(
-                "SELECT coalesce(sum(amount), 0) FROM events WHERE address = ANY($1) AND kind = 'stake_removed' AND ts > now() - interval '24 hours'",
+                "SELECT coalesce(sum(amount), 0) FROM events WHERE address = ANY($1) AND kind = 'stake_removed' AND ts > now() - interval '24 hours' AND ($2::text IS NULL OR hotkey = $2)",
             )
             .bind(&addrs)
+            .bind(hk)
             .fetch_one(pool)
             .await?,
         ),
@@ -203,6 +224,39 @@ pub async fn value(pool: &PgPool, r: &Rule) -> Result<Option<Decimal>> {
     })
 }
 
+/// Claimable (accrued) on one validator, summed over the rule's wallets: the level now, or its
+/// 24 h change plus what was claimed from that validator meanwhile.
+async fn claimable_on_validator(pool: &PgPool, r: &Rule, addrs: &[String], hk: &str, tao: bool) -> Result<Option<Decimal>> {
+    let now: Option<Decimal> = sqlx::query_scalar("SELECT sum(accrued) FROM positions_latest WHERE address = ANY($1) AND hotkey = $2")
+        .bind(addrs)
+        .bind(hk)
+        .fetch_one(pool)
+        .await?;
+    if r.metric == "claimable_level" {
+        return Ok(now);
+    }
+    let old: Option<Decimal> = sqlx::query_scalar(
+        "SELECT sum(accrued) FROM (
+             SELECT DISTINCT ON (address, netuid) accrued FROM position_snapshots
+             WHERE address = ANY($1) AND hotkey = $2 AND ts BETWEEN now() - interval '36 hours' AND now() - interval '24 hours'
+             ORDER BY address, netuid, ts DESC) t",
+    )
+    .bind(addrs)
+    .bind(hk)
+    .fetch_one(pool)
+    .await?;
+    let (Some(now), Some(old)) = (now, old) else { return Ok(None) };
+    let claimed: Decimal = sqlx::query_scalar(
+        "SELECT coalesce(sum(amount), 0) FROM claims WHERE address = ANY($1) AND hotkey = $2 AND ts > now() - interval '24 hours'",
+    )
+    .bind(addrs)
+    .bind(hk)
+    .fetch_one(pool)
+    .await?;
+    let delta = now - old + claimed;
+    Ok(if tao { Some(delta) } else { pct(delta, old) })
+}
+
 /// The Telegram text for a rule that fired (or a test of it).
 pub fn message(r: &Rule, scope: &str, v: Option<Decimal>, test: bool) -> String {
     let now = v.map(|v| format_value(r, v)).unwrap_or_else(|| "no data yet".into());
@@ -231,6 +285,7 @@ mod tests {
             id: Uuid::nil(),
             user_id: Uuid::nil(),
             wallet_address: None,
+            hotkey: None,
             metric: "claimable_level".into(),
             op: op.into(),
             threshold: Decimal::from(t),
